@@ -27,7 +27,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import clean  # noqa: E402
 import conf  # noqa: E402
+import contacts  # noqa: E402
 import guard  # noqa: E402
 import ledger as lg  # noqa: E402
 import llm  # noqa: E402
@@ -107,7 +109,8 @@ def cmd_list(cfg, book, now, args) -> dict:
             "closed_today": [shown(i, now) for i in closed],
             "digests": digests, "badge": nudge.badge(cfg, book, now), "focus_until": lg.stamp(focus) if focus else "",
             "work": book.kv("work_last") or {}, "backup": book.kv("backup") or {}, "now": lg.stamp(now),
-            "config_errors": cfg["config_errors"], "ai": ai_state(cfg)}
+            "config_errors": cfg["config_errors"], "ai": ai_state(cfg),
+            "sheet": "kol-mail" if conf.colleague(cfg) else "kol-sheet"}
 
 
 def ai_state(cfg) -> dict:
@@ -232,6 +235,8 @@ def cmd_act(cfg, book, now, args) -> dict:
     if action == "note":
         if not args.kol or not arg:
             return {"status": "error", "error": "note 要带 --kol 和 --arg"}
+        if not guard.KOL_KEY.fullmatch(args.kol):
+            return {"status": "error", "error": "--kol 要写达人编号（K 开头，或者同事版的 C、M 开头）"}
         book.add_note(args.kol, now, arg)
         book.set_kv(f"sig:{args.kol}", {})  # looked at again on the next round
         return {"status": "ok"}
@@ -334,13 +339,28 @@ def cmd_digest(cfg, book, now, args) -> dict:
 
 
 def read_sheet(cfg) -> dict:
+    """The sheet's rows and what goes with them. Only the sheet itself must be read; every other source (bookings,
+    chats, sent mails) that fails is said in "errors" and left empty, and the round goes on without it."""
+    if conf.colleague(cfg):
+        return review.read_colleague(cfg)
     attr_ids, closed_on = sources.popo_state(cfg)
     done, talk = sources.sheet_rows(cfg, "已谈成"), sources.sheet_rows(cfg, "洽谈中")
     sources.note_addresses(done + talk)  # an address on two rows is nobody's (sources.sent_mails)
-    return {"done": done, "talk": talk, "books": sources.bookings(cfg), "attr": attr_ids, "closed_on": closed_on,
-            "chats": sources.chat_activity(cfg), "held": sources.popo_held(cfg),
-            "names": {str(r.get("ID") or ""): str(r.get("KOL") or "") for r in done + talk},
-            "sent_at": sources.last_sent_times(cfg, done + talk) if cfg["sources"]["sent_mail"] else {}}
+    errors: list[str] = []
+
+    def soft(what: str, fn, empty):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001  one source that cannot be read never stops the others
+            errors.append(f"{what}：{e}"[:200])
+            return empty
+    rows = done + talk
+    return {"done": done, "talk": talk, "books": soft("约稿记录", lambda: sources.bookings(cfg), {}), "attr": attr_ids,
+            "closed_on": closed_on, "chats": soft("私信", lambda: sources.chat_activity(cfg), {}),
+            "held": sources.popo_held(cfg), "names": {str(r.get("ID") or ""): str(r.get("KOL") or "") for r in rows},
+            "sent_at": soft("发信记录", lambda: sources.last_sent_times(cfg, rows), {})
+            if cfg["sources"]["sent_mail"] else {},
+            "known": {str(r.get("ID")) for r in rows}, "stale_rows": rows, "errors": errors}
 
 
 def run_reviews(cfg, book, cands: list[dict], data: dict, now, complete) -> tuple[list[dict], list[str]]:
@@ -376,7 +396,41 @@ def run_reviews(cfg, book, cands: list[dict], data: dict, now, complete) -> tupl
     return results, errors
 
 
-def run_preps(cfg, book, now, complete, out: dict, asked_only: bool, chats: dict | None = None):
+def run_cluster_reviews(cfg, book, cands: list[dict], data: dict, now, complete) -> tuple[list[dict], list[str]]:
+    """A colleague's sheet: one look per contact cluster, each item filed under the member the model names."""
+    workdir, results, errors, jobs = conf.DATA / "claude-cwd", [], [], []
+    system = sources.read_text(cfg["rules"]) + review.CLUSTER_TASK
+    for cand in cands:
+        cluster = cand["cluster"]
+        try:
+            chosen, turn = review.cluster_pick(cfg, book, cluster)
+            text, ours = review.cluster_material(cfg, book, cluster, chosen, now, data["convs"])
+            errors += [f"{cluster['id']}: {e}" for e in ours["errors"]]
+            jobs.append((cand, chosen, turn, text, ours))
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{cluster['id']}: {e}")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(cfg["review"]["parallel"]))) as pool:
+        futures = {pool.submit(complete, cfg, "review", system, text, review.CLUSTER_SCHEMA, workdir):
+                   (cand, chosen, turn, ours) for cand, chosen, turn, text, ours in jobs}
+        for future in concurrent.futures.as_completed(futures):
+            cand, chosen, turn, ours = futures[future]
+            cluster = cand["cluster"]
+            if book.kv("work_lock"):
+                book.set_kv("work_lock", lg.stamp(dt.datetime.now()))
+            try:
+                answer = future.result()
+                stats = review.merge_cluster(cfg, book, cluster, chosen, answer, now, ours, bool(cand.get("quiet")))
+                book.set_kv(f"sig:{cluster['id']}", {"sig": cand["sig"], "at": lg.stamp(now),
+                                                     "summary": str(answer.get("summary") or "")[:80]})
+                book.set_kv(f"rot:{cluster['id']}", turn)
+                results.append({"id": cluster["id"], "kol": cand["row"]["KOL"], "members": len(chosen), **stats})
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{cluster['id']}: {e}")
+    return results, errors
+
+
+def run_preps(cfg, book, now, complete, out: dict, asked_only: bool, chats: dict | None = None,
+              data: dict | None = None):
     """Prepare what she asked for ("帮我做"), or what falls due soon. A failure she asked for is told to her."""
     for item in review.prep_candidates(cfg, book, now):
         asked = item["prep_state"] == "wanted"
@@ -384,7 +438,8 @@ def run_preps(cfg, book, now, complete, out: dict, asked_only: bool, chats: dict
             continue
         who = item["kol"] or lg.KIND_NAMES.get(item["kind"], "随手记")
         try:
-            done = review.prep_one(cfg, book, item, now, complete, conf.DATA / "claude-cwd", chats)
+            done = review.prep_one(cfg, book, item, now, complete, conf.DATA / "claude-cwd", chats,
+                                   (data or True) if conf.colleague(cfg) else False)
             out["prepared"].append({"id": done["id"], "title": done["title"]})
             if asked:
                 nudge.notify(book, f"料备好了 · {who}", done["title"], "点开看", link=f"#todo={done['id']}")
@@ -410,13 +465,19 @@ def cmd_work(cfg, book, now, args) -> dict:
         if not args.no_llm:  # what she is waiting for comes first, before the sheet is even read
             run_preps(cfg, book, now, args.complete, out, asked_only=True)
         data = read_sheet(cfg)
-        out["facts"] = review.sync_facts(cfg, book, data["done"], data["attr"], now, data.get("held"),
-                                         data.get("names"))
-        out["gone"] = review.sweep_gone(book, {str(r.get("ID")) for r in data["done"] + data["talk"]}, now)
+        out["errors"] += data.get("errors") or []
+        colleague = conf.colleague(cfg)
+        if not colleague:  # UID, AFF code, attribution sheet, 建联表: only the owner's sheet and POPO state have them
+            out["facts"] = review.sync_facts(cfg, book, data["done"], data["attr"], now, data.get("held"),
+                                             data.get("names"))
+        rows = data["done"] + data["talk"]
+        out["gone"] = review.sweep_gone(book, data.get("known") or {str(r.get("ID")) for r in rows}, now,
+                                        1 if colleague else 10)
         out["routines"], problems = review.ensure_routines(cfg, book, now)
         out["errors"] += problems
-        out["stale"] = review.mark_stale(book, data["done"] + data["talk"], data["chats"], data.get("sent_at") or {}, now)
-        if working:  # the sources that reach out (each behind its own switch in config.json, all off by default)
+        out["stale"] = review.mark_stale(book, data.get("stale_rows") or rows, data["chats"], data.get("sent_at") or {},
+                                         now)
+        if working and not colleague:  # the sources that reach out (each behind its own switch, all off by default)
             for name, step in (("watch", lambda: watch.run(cfg, book, now)),
                                ("gsheet", lambda: gsheet.run(cfg, book, data["done"], now)),
                                ("popo", lambda: popochat.run(cfg, book, now, args.complete, args.no_llm))):
@@ -426,11 +487,15 @@ def cmd_work(cfg, book, now, args) -> dict:
                 except Exception as e:  # noqa: BLE001  one source that fails never stops the round
                     out["errors"].append(f"{name}: {type(e).__name__}: {e}"[:200])
         if not args.no_llm:
-            cands = review.candidates(cfg, book, data["done"], data["talk"], data["chats"], data["books"], now, args.limit,
-                                      data.get("sent_at"))
-            out["reviewed"], errors = run_reviews(cfg, book, cands, data, now, args.complete)
+            if colleague:
+                cands = review.cluster_candidates(cfg, book, data, now, args.limit)
+                out["reviewed"], errors = run_cluster_reviews(cfg, book, cands, data, now, args.complete)
+            else:
+                cands = review.candidates(cfg, book, data["done"], data["talk"], data["chats"], data["books"], now,
+                                          args.limit, data.get("sent_at"))
+                out["reviewed"], errors = run_reviews(cfg, book, cands, data, now, args.complete)
             out["errors"] += errors
-            run_preps(cfg, book, now, args.complete, out, asked_only=False, chats=data["chats"])
+            run_preps(cfg, book, now, args.complete, out, asked_only=False, chats=data["chats"], data=data)
             if working:
                 day, clock = now.strftime("%Y-%m-%d"), now.strftime("%H:%M")
                 for which in ("morning", "evening"):
@@ -452,7 +517,19 @@ def cmd_work(cfg, book, now, args) -> dict:
 
 
 def cmd_review(cfg, book, now, args) -> dict:
+    if not guard.KOL_KEY.fullmatch(args.kol or ""):
+        return {"status": "error", "error": "--kol 要写达人编号（K 开头，或者同事版的 C、M 开头）"}
     data = read_sheet(cfg)
+    if conf.colleague(cfg):
+        cluster, _ = review.find_cluster(data["clusters"], args.kol)
+        if cluster is None:
+            return {"status": "error", "error": f"{args.kol} 不在总表里，或者已经结束"}
+        ids = contacts.ids_of(cluster)
+        cand = {"cluster": cluster, "row": review.cluster_row(cluster), "sig": review.cluster_sig(book, cluster, data),
+                "quiet": False}
+        results, errors = run_cluster_reviews(cfg, book, [cand], data, now, args.complete)
+        return {"status": "ok" if results else "error", "reviewed": results, "errors": errors,
+                "items": [shown(i, now) for kid in ids for i in book.items("open", kol_id=kid)]}
     row = next((r for r in data["done"] + data["talk"] if r.get("ID") == args.kol), None)
     if row is None:
         return {"status": "error", "error": f"{args.kol} 不在已谈成或洽谈中"}
@@ -464,8 +541,62 @@ def cmd_review(cfg, book, now, args) -> dict:
             "items": [shown(i, now) for i in book.items("open", kol_id=args.kol)]}
 
 
+WHO_FIELDS = "ID,KOL,项目,阶段,邮箱,频道链接,聊天账号"
+WHO_MAX = 10
+
+
+def who_entries(cfg) -> list[dict]:
+    """Everyone a name can be looked up among: the owner's sheet (those talking or dealing), or a colleague's copy
+    (everyone on it; members of an agency carry its M id)."""
+    if not conf.colleague(cfg):
+        rows = sources.sheet_rows(cfg, "已谈成", WHO_FIELDS) + sources.sheet_rows(cfg, "洽谈中", WHO_FIELDS)
+        return [{"kol_id": str(r.get("ID") or ""), "kol": str(r.get("KOL") or ""), "stage": str(r.get("阶段") or ""),
+                 "project": str(r.get("项目") or ""), "emails": sorted(sources.addresses_of(str(r.get("邮箱") or ""))),
+                 "channel": str(r.get("频道链接") or ""), "chats": contacts.chats_of(r.get("聊天账号"))} for r in rows]
+    snap, _ = sources.todo_sheet(cfg)
+    everyone = contacts.members(snap, cfg["stage_words"])
+    mcn = {}
+    for c in contacts.clusters([m for m in everyone if m["阶段"] != "结束"]):
+        for m in c["members"]:
+            mcn[m["ID"]] = (c["mcn_id"], c["mcn"])
+    return [{"kol_id": m["ID"], "kol": m["KOL"], "stage": m["阶段"], "emails": m["_emails"], "channel": m["频道链接"],
+             "chats": m["_chats"], "mcn_id": mcn.get(m["ID"], ("", ""))[0], "mcn": mcn.get(m["ID"], ("", ""))[1]}
+            for m in everyone]
+
+
+def who_score(query: str, e: dict) -> int:
+    q, name = query.lower(), e["kol"].lower()
+    if q in (e["kol_id"].lower(), (e.get("mcn_id") or "").lower()):
+        return 6
+    if q in e["emails"] or q in e["chats"]:
+        return 5
+    if q == name:
+        return 4
+    if q in name:
+        return 3
+    if q in contacts.norm_channel(e["channel"]):
+        return 2
+    if any(q in a for a in e["emails"]) or (e.get("mcn") and q in e["mcn"].lower()):
+        return 1
+    return 0
+
+
+def cmd_who(cfg, book, now, args) -> dict:
+    """Read only: which KOL id goes with a name, an address, a chat account or a channel link, so a note or an item
+    can be filed under the right one. Nothing is written."""
+    query = clean.line(args.payload.get("text") or args.text, 100).strip()
+    if len(query) < 2:
+        return {"status": "error", "error": "要带 --text，写名字、邮箱、频道链接或聊天账号，至少两个字"}
+    entries = who_entries(cfg)
+    hits = sorted(((who_score(query, e), e) for e in entries), key=lambda x: (-x[0], x[1]["kol"]))
+    found = [e for s, e in hits if s][:WHO_MAX]
+    return {"status": "ok", "query": query, "matches": found, "more": max(0, sum(1 for s, _ in hits if s) - WHO_MAX),
+            "sheet": "kol-mail" if conf.colleague(cfg) else "kol-sheet"}
+
+
 COMMANDS = {"tick": cmd_tick, "work": cmd_work, "list": cmd_list, "now": cmd_now, "add": cmd_add, "act": cmd_act,
-            "notice": cmd_notice, "stats": cmd_stats, "digest": cmd_digest, "review": cmd_review, "setup": cmd_setup}
+            "notice": cmd_notice, "stats": cmd_stats, "digest": cmd_digest, "review": cmd_review, "setup": cmd_setup,
+            "who": cmd_who}
 
 
 def main(argv: list[str] | None = None, now: dt.datetime | None = None, complete=None) -> int:

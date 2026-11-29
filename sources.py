@@ -236,23 +236,30 @@ def _local_stamp(iso: str) -> str:
     return (moment.astimezone().replace(tzinfo=None) if moment.tzinfo else moment).strftime("%Y-%m-%d %H:%M")
 
 
-def sent_mails(cfg: dict, kol_id: str, addresses: str, limit: int = 8) -> list[dict]:
+def sent_mails(cfg: dict, kol_id: str, addresses: str, limit: int = 8, cluster: bool = False) -> list[dict]:
     """The mails she sent this KOL, oldest first, newest `limit`: those KOL Mail sent itself with their text (its
     learning store keeps them 180 days; only time, channel, message id and text are read), and the others it only
     saw in the 已发送 folder, as "one was sent, its text is not on this computer". A mail filed under another KOL, or
-    to an address that is not this KOL's alone, is never taken."""
-    if not guard.KOL_ID.fullmatch(str(kol_id)):
+    to an address that is not this KOL's alone, is never taken.
+    cluster: a colleague's contact cluster (kol_id ""), whose addresses are all its own, shared ones too: the mails
+    to an agency belong to the cluster as a whole and the review sorts out whom each is about."""
+    if cluster:
+        wanted = addresses_of(addresses)
+        if not wanted:
+            return []
+    elif not guard.KOL_ID.fullmatch(str(kol_id)):
         return []
-    wanted = own_addresses(kol_id, addresses)
+    else:
+        wanted = own_addresses(kol_id, addresses)
     out: list[dict] = []
     seen_ids: set[str] = set()
     db = _ro(cfg["learning_db"])
     if db is not None:
         try:
             since = (dt.datetime.now() - dt.timedelta(days=SENT_DAYS)).timestamp()
-            sql = ("SELECT at, channel, message_id, sent_body FROM episodes WHERE sent_body!='' AND at>=? AND "
+            sql = ("SELECT at, channel, message_id, address, sent_body FROM episodes WHERE sent_body!='' AND at>=? AND "
                    "(kol_id=?")
-            args: list = [since, kol_id]
+            args: list = [since, kol_id or "\x00"]
             if wanted:
                 sql += (f" OR ((kol_id IS NULL OR kol_id='') AND address!='' AND "
                         f"lower(address) IN ({','.join('?' * len(wanted))}))")
@@ -266,7 +273,8 @@ def sent_mails(cfg: dict, kol_id: str, addresses: str, limit: int = 8) -> list[d
             if r["message_id"]:
                 seen_ids.add(str(r["message_id"]))
             out.append({"at": dt.datetime.fromtimestamp(float(r["at"])).strftime("%Y-%m-%d %H:%M"),
-                        "channel": str(r["channel"] or ""), "body": our_body(r["sent_body"]), "subject": ""})
+                        "channel": str(r["channel"] or ""), "body": our_body(r["sent_body"]), "subject": "",
+                        "to": str(r["address"] or "").lower()})
     index = sent_index(cfg) if wanted else {}
     horizon = (dt.datetime.now() - dt.timedelta(days=SENT_DAYS)).strftime("%Y-%m-%d")
     for a in wanted:
@@ -274,7 +282,7 @@ def sent_mails(cfg: dict, kol_id: str, addresses: str, limit: int = 8) -> list[d
             if (not m["message_id"] or m["message_id"] not in seen_ids) and m["at"] >= horizon:
                 if m["message_id"]:
                     seen_ids.add(m["message_id"])
-                out.append({"at": m["at"], "channel": "email", "body": "", "subject": m["subject"]})
+                out.append({"at": m["at"], "channel": "email", "body": "", "subject": m["subject"], "to": a})
     return sorted(out, key=lambda m: m["at"])[-limit:]
 
 
@@ -337,3 +345,188 @@ def read_text(path: str, limit: int = 40000) -> str:
         return Path(path).read_text(encoding="utf-8-sig")[:limit]
     except OSError:
         return ""
+
+
+# ---------------------------------------------------------------- a colleague's computer (no kol-sheet)
+# The sheet is KOL Mail's copy of the colleague's own (todo_sheet.json, only the mapped columns); people are known by
+# their addresses and chat accounts (contacts.py). Each source below fails on its own: one that is missing is empty,
+# one that is broken raises SourceError for that source alone, and the round goes on with the others.
+
+SNAPSHOT_MAX_BYTES = 5_000_000
+SNAPSHOT_FIELDS = {"name": 200, "channel": 300, "chat": 400, "owner": 40, "summary": 500, "last_contact": 40,
+                   "stage": 40, "terms": 500}
+NOT_RECEIVED = {"已发送", "草稿", "已删除", "垃圾邮件", "sent", "drafts", "trash", "deleted", "junk", "spam"}
+PERSONS_MAX_BYTES = 5_000_000
+_EMAIL = re.compile(r"[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+")
+
+
+def todo_sheet(cfg: dict) -> tuple[list[dict], str]:
+    """(the rows of the colleague's sheet, when KOL Mail read it). Every field is checked for its type and cut to
+    its length; anything else in the file is not taken."""
+    path = Path(cfg["todo_sheet"])
+    try:
+        if path.stat().st_size > SNAPSHOT_MAX_BYTES:
+            raise SourceError("KOL Mail 存的总表快照太大，没有读")
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise SourceError("还没有总表：在 KOL Mail 的设置里连上自己的总表、对应好列，它读一遍以后（最多十分钟）这里就有了") \
+            from None
+    except (OSError, ValueError):
+        raise SourceError("KOL Mail 存的总表快照读不懂") from None
+    if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+        raise SourceError("KOL Mail 存的总表快照格式不对")
+    rows = []
+    for r in data["rows"][:5000]:
+        if not isinstance(r, dict):
+            continue
+        emails = r.get("emails") if isinstance(r.get("emails"), list) else []
+        item = {"row": r["row"] if type(r.get("row")) is int and 0 < r["row"] < 1_000_000 else 0,
+                "emails": [e for e in (str(x)[:254].lower() for x in emails[:10] if isinstance(x, str))
+                           if _EMAIL.fullmatch(e)]}
+        for key, cap in SNAPSHOT_FIELDS.items():
+            value = r.get(key)
+            item[key] = clean.line(value, cap) if isinstance(value, str) else ""
+        rows.append(item)
+    return rows, clean.line(data.get("at") if isinstance(data.get("at"), str) else "", 40)
+
+
+_received: dict = {}
+
+
+def received_index(cfg: dict) -> dict[str, list[dict]]:
+    """sender address -> [{at, subject, message_id, to}] of the mails in every folder but the sent, draft, deleted and
+    junk ones (colleagues move mails into folders of their own), from KOL Mail's index files: metadata only."""
+    folder = Path(cfg["mail_index"])
+    try:
+        files = sorted(f for f in folder.glob("account-*/*.json") if f.name != "persons.json")
+        stamp_ = tuple((str(f), f.stat().st_mtime, f.stat().st_size) for f in files)
+    except OSError:
+        return {}
+    if _received.get("stamp") == stamp_:
+        return _received["by"]
+    by: dict[str, list[dict]] = {}
+    for f, (_, _, size) in zip(files, stamp_):
+        if size > INDEX_MAX_BYTES:
+            continue
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or str(data.get("box") or "").strip().lower() in NOT_RECEIVED:
+            continue
+        for e in data.get("emails") or []:
+            if not isinstance(e, dict):
+                continue
+            sender = addresses_of(str(e.get("sender") or ""))
+            if len(sender) != 1:
+                continue
+            by.setdefault(sender.pop(), []).append({"at": _local_stamp(str(e.get("date") or "")),
+                                                    "subject": str(e.get("subject") or "")[:200],
+                                                    "message_id": str(e.get("message_id") or "")[:300],
+                                                    "to": sorted(addresses_of(str(e.get("recipients") or "")))[:20]})
+    _received.update({"stamp": stamp_, "by": by})
+    return by
+
+
+def persons(cfg: dict) -> dict[str, str]:
+    """Message-ID -> the creator's address KOL Mail filed that mail under (an agency writing about one of several)."""
+    out: dict[str, str] = {}
+    try:
+        files = sorted(Path(cfg["mail_index"]).glob("account-*/persons.json"))
+    except OSError:
+        return {}
+    for f in files:
+        try:
+            if f.stat().st_size > PERSONS_MAX_BYTES:
+                continue
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            for mid, v in data.items():
+                if isinstance(v, list) and v and isinstance(v[0], str) and _EMAIL.fullmatch(v[0].lower()):
+                    out[str(mid)[:300]] = v[0].lower()
+    return out
+
+
+def received_mails(cfg: dict, addresses: list[str], limit: int) -> list[dict]:
+    """The mails these addresses sent, oldest first, the newest `limit`: subject, the Chinese translation KOL Mail
+    made of it, and who KOL Mail says it is about."""
+    index = received_index(cfg)
+    horizon = (dt.datetime.now() - dt.timedelta(days=SENT_DAYS)).strftime("%Y-%m-%d")
+    mails = sorted((dict(m, sender=a) for a in addresses for m in index.get(a, []) if m["at"] >= horizon),
+                   key=lambda m: m["at"])[-limit:]
+    if not mails:
+        return []
+    about = persons(cfg)
+    zh = mail_translations(cfg, [m["message_id"] for m in mails])
+    for m in mails:
+        m["zh"] = zh.get(m["message_id"], "")
+        m["about"] = about.get(m["message_id"], "")
+    return mails
+
+
+def their_texts(cfg: dict, addresses: list[str], limit: int = 6) -> list[dict]:
+    """The other side's mail as KOL Mail kept it when it answered (learning store, 180 days): the one place a Chinese
+    mail's own text is on this computer. Only time, address and that text are read."""
+    db = _ro(cfg["learning_db"]) if addresses else None
+    if db is None:
+        return []
+    try:
+        since = (dt.datetime.now() - dt.timedelta(days=SENT_DAYS)).timestamp()
+        rows = db.execute(f"SELECT at, address, kol_text FROM episodes WHERE kol_text!='' AND at>=? AND "
+                          f"lower(address) IN ({','.join('?' * len(addresses))}) ORDER BY at DESC LIMIT ?",
+                          (since, *addresses, limit)).fetchall()
+    except sqlite3.Error as e:
+        raise SourceError(f"读来信原文失败：{type(e).__name__}") from None
+    finally:
+        db.close()
+    return [{"at": dt.datetime.fromtimestamp(float(r["at"])).strftime("%Y-%m-%d %H:%M"),
+             "address": str(r["address"] or "").lower(), "text": str(r["kol_text"] or "")[:1500]}
+            for r in reversed(rows)]
+
+
+def _conv_token(channel: str, peer: str) -> str:
+    return f"{'tg' if channel == 'telegram' else 'dc'}:{peer}" if peer else ""
+
+
+def chat_convs(cfg: dict) -> list[dict]:
+    """Every chat KOL Mail has with a message in it: its key, the address and chat account it goes by, its newest
+    message (UTC ISO), how many."""
+    db = _ro(cfg["chats_db"])
+    if db is None:
+        return []
+    try:
+        rows = db.execute("SELECT c.key, c.channel, c.peer_id, c.kol_email, MAX(m.at) AS last, COUNT(m.id) AS n "
+                          "FROM conv c JOIN msg m ON m.conv=c.key GROUP BY c.key").fetchall()
+    except sqlite3.Error as e:
+        raise SourceError(f"读私信库失败：{e}") from None
+    finally:
+        db.close()
+    return [{"key": str(r["key"]), "email": str(r["kol_email"] or "").lower(),
+             "token": _conv_token(str(r["channel"] or ""), str(r["peer_id"] or "")), "last": r["last"] or "",
+             "count": r["n"] or 0} for r in rows]
+
+
+def convs_of(convs: list[dict], emails: list[str], tokens: list[str]) -> list[dict]:
+    emails, tokens = set(emails), set(tokens)
+    return [c for c in convs if (c["email"] and c["email"] in emails) or (c["token"] and c["token"] in tokens)]
+
+
+def chat_messages_of(cfg: dict, keys: list[str], limit: int) -> list[dict]:
+    """The latest messages over these chats, oldest first, with the address and chat account each chat goes by."""
+    db = _ro(cfg["chats_db"]) if keys else None
+    if db is None:
+        return []
+    try:
+        rows = db.execute(f"SELECT m.at, m.out, m.text, m.zh, c.channel, c.kol_email, c.peer_id FROM msg m "
+                          f"JOIN conv c ON c.key=m.conv WHERE m.conv IN ({','.join('?' * len(keys))}) "
+                          f"ORDER BY m.at DESC LIMIT ?", (*keys, limit)).fetchall()
+    except sqlite3.Error as e:
+        raise SourceError(f"读私信库失败：{e}") from None
+    finally:
+        db.close()
+    return [{"at": r["at"], "mine": bool(r["out"]), "text": (r["text"] or "")[:700],
+             "zh": (r["zh"] or "")[:500] if not r["out"] else "", "channel": r["channel"],
+             "email": str(r["kol_email"] or "").lower(),
+             "token": _conv_token(str(r["channel"] or ""), str(r["peer_id"] or ""))} for r in reversed(rows)]

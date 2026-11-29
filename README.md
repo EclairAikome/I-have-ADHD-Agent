@@ -14,8 +14,8 @@ I have ADHD Agent（下文叫“管家”）是给 KOL 商务用的提醒 agent�
 |---|---|---|
 | Windows 10 或 11 | 运行环境 | 是 |
 | Python 3.10 以上 | 运行管家本身，只用标准库，不用装别的包 | 是 |
-| KOL Mail | 每分钟叫醒管家，用桌宠和待办页显示提醒；管家读的私信和邮件也来自它 | 是 |
-| kol-sheet（KOL 总表脚本 `kol.py`） | 管家经它只读 KOL 总表 | 是 |
+| KOL Mail | 每分钟叫醒管家，用桌宠和待办页显示提醒；管家读的总表、私信和邮件都来自它 | 是 |
+| kol-sheet（KOL 总表脚本 `kol.py`） | 用固定格式总表的人经它只读总表。没有它，管家就读你在 KOL Mail 设置里连的自己的总表 | 否 |
 | CodeMaker 或 Claude Code（二选一，已登录） | 复查、备料、写小结时调的 AI | 是 |
 | popo-cli | 读结算表和白名单里的工作群，开关默认关 | 否 |
 
@@ -27,10 +27,10 @@ I have ADHD Agent（下文叫“管家”）是给 KOL 商务用的提醒 agent�
 
 ```text
 请帮我安装 I have ADHD Agent（KOL 提醒管家），仓库是 https://github.com/EclairAikome/I-have-ADHD-Agent 。
-1. 把仓库克隆到放 kol-sheet 的那个工作目录下，文件夹叫「管家」。
+1. 把仓库克隆到我的工作目录下（用 kol-sheet 的话放在 kol-sheet 旁边），文件夹叫「管家」。
 2. 读一遍仓库里的 README.md 和 skill/SKILL.md，把 skill/SKILL.md 装成你的技能，以后我说“记一下”“现在该干嘛”“我还欠谁什么”就照它做。
-3. 核对依赖：Python 3.10 以上、KOL Mail、kol-sheet\kol.py、CodeMaker 或 Claude Code。缺什么先告诉我，不要自己装别的东西。
-4. 打开 conf.py，把 SHEET_PYTHON、KOL_PY、KOL_MAIL_DATA 改成这台电脑上的实际位置（KOL Mail 的数据一般在 %LOCALAPPDATA%\kol-mail\app\data）。别的地方不要改。
+3. 核对依赖：Python 3.10 以上、KOL Mail、CodeMaker 或 Claude Code。没有 kol-sheet 的，确认 KOL Mail 设置里已经连上我自己的总表、对应好列（“阶段”“方案/条件”两列有就对上）。缺什么先告诉我，不要自己装别的东西。
+4. 用 kol-sheet 的，打开 conf.py 把 SHEET_PYTHON 改成这台电脑上装了 pywin32 的 Python。没有 kol-sheet 的这一步跳过。别的地方不要改。
 5. 把 config.example.json 复制成 config.json。
 6. 在 KOL Mail 的 settings.json 里把 todo.command 设成 ["<python.exe 的完整路径>", "<管家文件夹>\butler.py"]，然后重启 KOL Mail。
 7. 引导我在 PowerShell 里进到管家文件夹，运行 python butler.py setup，选 CodeMaker 或 Claude Code，确认试调用通过。
@@ -44,6 +44,7 @@ I have ADHD Agent（下文叫“管家”）是给 KOL 商务用的提醒 agent�
 - KOL Mail 页面右上的“待办”是完整清单，开工和收工各有一段小结，告诉你先做哪几件。
 - 在 AI 会话里直接说话就行，比如“记一下，周五前给 Ana 回报价”“现在该干嘛”“我还欠谁什么”“Ana 的合同我发了”“专注一小时”。
 - 想换 AI，在管家文件夹里运行 `python butler.py setup`。
+- 没用 kol-sheet 的，管家按邮箱和聊天账号认人。同一个 MCN 或经纪人对接的几位达人会放在一起看，每件事记在具体那位名下，MCN 自己的事单独记。没在 KOL Mail 里接 Telegram 或 Discord 的，管家只看邮件，别的照常。
 - 提醒的节奏（一天几件、隔多久）在 `config.json` 里改，判断规矩在 `规矩.md` 里改。仓库里的 `规矩.md` 是示例，换成你们自己的流程。
 
 ## 防提示词注入
@@ -69,6 +70,7 @@ I have ADHD Agent（下文叫“管家”）是给 KOL 商务用的提醒 agent�
 | `guard.py` | 权限关口 |
 | `clean.py` | 模型的话进账本之前要过的检查 |
 | `sources.py` | 只读地取数据（总表、私信库、发信记录） |
+| `contacts.py` | 没有 kol-sheet 时按邮箱和聊天账号认人，把同一个 MCN 的达人连成一圈 |
 | `watch.py`、`fetch.py` | 查谈成的 YouTube 达人有没有发新视频 |
 | `gsheet.py` | 读结算表，给付款类的事销账 |
 | `popochat.py` | 读白名单里的工作群，找同事交代给你的事 |

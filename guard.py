@@ -56,7 +56,9 @@ def child_env(extra: dict | None = None) -> dict:
 
 # ---------------------------------------------------------------- the programs and what may be asked of them
 
-KOL_ID = re.compile(r"K[0-9]{3,6}")
+KOL_ID = re.compile(r"K[0-9]{3,6}")  # what kol.py is asked about
+# what the ledger files an item under: a K id, or on a colleague's computer a member (C) or an MCN itself (M)
+KOL_KEY = re.compile(r"K[0-9]{3,6}|[CM][0-9a-f]{8}")
 DIGITS = re.compile(r"[0-9]{1,13}")
 KOL_VERBS = {"list", "get", "bookings"}           # kol.py: only the ones that read
 KOL_STAGES = {"已谈成", "洽谈中"}

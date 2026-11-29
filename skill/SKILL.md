@@ -34,6 +34,7 @@ python -X utf8 ".../butler.py" add --stdin < "<scratchpad>/todo.json"
 - due 写成 `YYYY-MM-DD`。主人没说日子的，承诺类默认下一个工作日，别的问一句或者留给管家按默认时限补（不传 due）。
 - kind 从这些里选：promise（答应过的事）、reply（该回的话）、pay、contract、brief、payee、share（后台分成）、review（审片）、live（核对上线）、receipt（确认收款）、trail（留痕）、chase（跟进对方）、manual（和达人无关的杂事）。
 - 对方欠的东西加 `"owner": "them"`，due 写主人该回头跟进的日子。
+- 不知道编号时先查：`butler.py who --text "Ana"`（名字、邮箱、频道链接、聊天账号都行，只读）。matches 第一条通常就是，有几条同名的要问主人是哪位。没有 kol-sheet 的电脑（同事版）上编号是 C 或 M 开头的 9 位，M 是 MCN 本身。查不到就只写 kol（名字），kol_id 留空。
 - 主人只丢来一句话、没有别的信息时，直接 `{"text": "周三前给 leader 交方案"}`，管家自己认日子。
 - leader 和同事在 POPO 里交代的事，主人没打开 `popo_chats` 开关、没把会话写进白名单之前，管家读不到，只能靠主人说了以后这样记。
 

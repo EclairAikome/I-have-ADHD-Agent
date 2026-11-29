@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 import clean
+import contacts
 import ledger as lg
 import sources
 
@@ -501,11 +502,13 @@ def ensure_routines(cfg: dict, book: lg.Ledger, now: dt.datetime) -> tuple[int, 
     return made, problems
 
 
-def sweep_gone(book: lg.Ledger, known: set[str], now: dt.datetime) -> int:
+def sweep_gone(book: lg.Ledger, known: set[str], now: dt.datetime, fewest: int = 10) -> int:
     """A KOL who is no longer talking or dealing with her (declined, bounced, taken off the sheet) is not looked at
     any more: what the reviews had found on them is dropped, so nobody who said no is ever chased. What she or a
     session wrote down herself stays."""
-    if len(known) < 10:  # a sheet that came back nearly empty is a reading gone wrong, not everybody leaving
+    # a sheet that came back nearly empty is a reading gone wrong, not everybody leaving. A colleague's copy is only
+    # written after a good read, so there any sheet with someone on it counts (fewest 1)
+    if len(known) < fewest:
         return 0
     gone = [i for i in book.items("open") if i["kol_id"] and i["kol_id"] not in known and i["source"] == "review"]
     for item in gone:
@@ -583,16 +586,28 @@ def last_sent_at(sent: list[dict]) -> str:
 
 def allowed_links(cfg: dict, row: dict, playbook: str) -> list[str]:
     """The only links a draft may carry: those in the playbook, the brief links in config.json, the KOL's own channel."""
-    return clean.find_links(playbook) + list(cfg["briefs"].values()) + [str(row.get("频道链接") or "")]
+    return clean.find_links(playbook) + list(cfg["briefs"].values()) + str(row.get("频道链接") or "").split()
 
 
 def prep_one(cfg: dict, book: lg.Ledger, item: dict, now: dt.datetime, complete, workdir: Path,
-             chats: dict | None = None) -> dict:
+             chats: dict | None = None, colleague: dict | bool = False) -> dict:
+    """colleague: on a colleague's computer, True, or what read_colleague gave this round."""
     parts = [today_line(now), "", "【要办的这件事】", f"类型：{lg.KIND_NAMES.get(item['kind'], item['kind'])}",
              f"事项：{q(item['title'], 200)}", f"出处：{q(item['detail'], 1500)}", f"截止：{item['due'] or '无'}",
              f"谁欠的：{'主人' if item['owner'] == 'me' else '对方（主人要跟进）'}"]
     project, row, ours, sig = "", {}, {"said": [], "terms": ""}, ""
-    if item["kol_id"]:
+    if item["kol_id"] and colleague:
+        data = colleague if isinstance(colleague, dict) else read_colleague(cfg)
+        cluster, member = find_cluster(data["clusters"], item["kol_id"])
+        if cluster is None:
+            raise ValueError("总表里找不到这位了")
+        chosen = [member] if member else cluster_pick(cfg, book, cluster)[0]
+        text, got = cluster_material(cfg, book, cluster, chosen, now, data["convs"])
+        parts += ["", text]
+        ours = {"said": got["common"] + [s for v in got["member"].values() for s in v], "terms": got["terms"]}
+        row = member or cluster_row(cluster)
+        sig = material_sig(row, data["chats"].get(item["kol_id"]), data["sent_at"].get(item["kol_id"], ""))
+    elif item["kol_id"]:
         row, logs = sources.kol_detail(cfg, item["kol_id"], cfg["review"]["log_rows"])
         project = str(row.get("项目") or "")
         sent = our_mails(cfg, row)
@@ -610,8 +625,8 @@ def prep_one(cfg: dict, book: lg.Ledger, item: dict, now: dt.datetime, complete,
     playbook = sources.read_text(cfg["playbook"])
     hint = PREP_HINTS.get(item["kind"], "把主人办这件事要用的草稿或要填的值备好。")
     system = (sources.read_text(cfg["rules"])
-              + "\n\n## 谈判手册（起草时参考。和上面的规矩冲突时以规矩为准；付款渠道固定为 PayoutHub，"
-                "不要把走哪个渠道列给主人定。手册是内部材料，里面的句子不要照抄进草稿）\n\n" + playbook
+              + "\n\n## 谈判手册（起草时参考。和上面的规矩冲突时以规矩为准；付款渠道就是 PayoutHub，手册里 Task Center 的"
+                "说法已经过时，不要把走哪个渠道列给主人定。手册是内部材料，里面的句子不要照抄进草稿）\n\n" + playbook
               + PREP_TASK + "\n这件事的要点：" + hint + "\n")
     answer = complete(cfg, "prep", system, "\n".join(parts), PREP_SCHEMA, workdir, timeout=420)
     draft = clean.text(answer.get("draft"), clean.LIMITS["draft"])
@@ -728,3 +743,312 @@ def make_digest(cfg: dict, book: lg.Ledger, which: str, now: dt.datetime, comple
         out["note"] = f"模型没写成，这是直接列出来的：{e}"
     out.update({"which": which, "at": lg.stamp(now)})
     return out
+
+
+# ---------------------------------------------------------------- a colleague's sheet: contact clusters
+
+CLUSTER_TASK = """
+## 这一次要做的
+
+下面是一个联系圈的材料。圈里的达人共用邮箱或聊天账号，多半是同一个 MCN 或经纪人在对接，名单里每位都有编号。
+按上面的规矩列出这些达人身上的事项，每条给出最新判断。只输出规定格式的 JSON。
+- 每条都要填 kol，只能填名单里的编号。说的是哪位达人就填哪位。分不清是哪位的事，或者是 MCN 本身的事（比如回它这封信），填 MCN 编号；名单里没有 MCN 编号就填那位达人。
+- 一封信里说了几位达人的事，分开记成几条。
+- 已经挂着的事项，key 原样写回（带编号的整段），不要挪到别的达人名下。
+- 说哪件事做完了，依据要是我方原话，而且原话里点到这位达人的名字（圈里只有一位达人时不用）。
+summary 用一句中文写这个圈当前的履约局面，不超过 40 个字。
+"""
+CLUSTER_SCHEMA = json.loads(json.dumps(REVIEW_SCHEMA))
+CLUSTER_SCHEMA["properties"]["items"]["items"]["properties"]["kol"] = {"type": "string"}
+CLUSTER_SCHEMA["properties"]["items"]["items"]["required"].append("kol")
+
+
+def cluster_row(cluster: dict) -> dict:
+    """The cluster as one row (its id, its name, its newest contact), for what is filed under the MCN itself."""
+    return {"ID": cluster["mcn_id"] or cluster["id"], "KOL": contacts.shown_name(cluster, None if cluster["mcn_id"]
+                                                                                else cluster["members"][0]),
+            "更新时间": max((m["更新时间"] for m in cluster["members"]), default=""), "项目": "",
+            "阶段": "已谈成" if any(m["阶段"] == "已谈成" for m in cluster["members"]) else "洽谈中",
+            "频道链接": " ".join(m["频道链接"] for m in cluster["members"] if m["频道链接"])}
+
+
+def _who(cluster: dict, chosen: list[dict]) -> dict[str, dict]:
+    """A contact that is one listed member's alone -> that member (a shared one tells nobody apart)."""
+    shared = set(cluster["shared"])
+    return {c: m for m in chosen for c in m["_emails"] + m["_chats"] if c not in shared}
+
+
+def cluster_material(cfg: dict, book: lg.Ledger, cluster: dict, chosen: list[dict], now: dt.datetime,
+                     convs: list[dict]) -> tuple[str, dict]:
+    """(the material for one cluster, our own words in it). Our words are kept apart: those of one member (the
+    sheet's 阶段 and 方案/条件 on their row, her notes about them) and those of the whole cluster (mails she sent,
+    her private messages, notes about the MCN), so that closing one member's item can be made to name them.
+    Each source that cannot be read is said in "errors"; the rest of the material is still given."""
+    rc, ids = cfg["review"], [m["ID"] for m in chosen] + ([cluster["mcn_id"]] if cluster["mcn_id"] else [])
+    out, common, member, terms, errors = [today_line(now)], [], {i: [] for i in ids}, [], []
+    who = _who(cluster, chosen)
+    if cluster["mcn_id"]:
+        part = f"（圈里一共 {len(cluster['members'])} 位，这一轮只看下面这 {len(chosen)} 位）" \
+            if len(chosen) < len(cluster["members"]) else ""
+        out += ["", "【这个联系圈】", f"MCN 编号 {cluster['mcn_id']}，{q(cluster['mcn'] or 'MCN', 80)}，"
+                f"共用的联系方 {q('、'.join(cluster['shared']), 400)}。它对接下面这些达人{part}"]
+    out += ["", "【达人名单】"]
+    for m in chosen:
+        bits = [f"编号 {m['ID']}", f"名字 {q(m['KOL'], 200)}", f"阶段 {m['阶段']}"]
+        if m["原阶段"] and m["原阶段"] != m["阶段"]:
+            bits[-1] += f"（表里写的是 {q(m['原阶段'], 40)}）"
+        for field in ("方案/条件", "待办方", "进展摘要", "频道链接", "邮箱", "聊天账号", "更新时间"):
+            if m[field]:
+                bits.append(f"{field} {q(m[field], 500)}")
+        out.append(" | ".join(bits))
+        for field, value in (("阶段", m["原阶段"]), ("方案/条件", m["方案/条件"])):
+            if value:
+                member[m["ID"]].append((m["更新时间"], f"{field}：{value}"))
+        if m["方案/条件"]:
+            terms.append(m["方案/条件"])
+    names = {m["ID"]: m["KOL"] for m in chosen}
+
+    def about(addresses: list[str]) -> str:
+        hit = {who[a]["ID"] for a in addresses if a in who}
+        return f"（说的是 {q(names[next(iter(hit))], 60)} {next(iter(hit))}）" if len(hit) == 1 else ""
+    try:
+        mails = sources.received_mails(cfg, cluster["emails"], rc["log_rows"])
+        kept = sources.their_texts(cfg, cluster["emails"])
+    except sources.SourceError as e:
+        errors.append(str(e))
+        mails, kept = [], []
+    # the text KOL Mail kept goes with the newest mail from that address before it that has no translation
+    for k in kept:
+        hit = next((m for m in reversed(mails) if m["sender"] == k["address"] and m["at"] <= k["at"]
+                    and not m["zh"] and not m.get("text")), None)
+        if hit:
+            hit["text"] = k["text"]
+            k["used"] = True
+    if mails:
+        out += ["", "【对方来信，旧到新】"]
+        for m in mails:
+            filed = who.get(m["about"]) if m["about"] else None
+            line = f"{m['at']} 来自 {clean.line(m['sender'], 120)}" \
+                + (f"（KOL Mail 记为在说 {q(names[filed['ID']], 60)} {filed['ID']}）" if filed
+                   else about([m["sender"], *m["to"]]))
+            line += f"：主题 {q(m['subject'], 200)}"
+            if m["zh"]:
+                line += f"\n    译文：{q(m['zh'], 900)}"
+            elif m.get("text"):
+                line += f"\n    原文：{q(m['text'], 1500)}"
+            out.append(line)
+    rest = [k for k in kept if not k.get("used")]
+    if rest:
+        out += ["", "【对方来信原文（KOL Mail 回信时存下的）】"]
+        out += [f"{k['at']} 来自 {clean.line(k['address'], 120)}{about([k['address']])}：{q(k['text'], 1500)}"
+                for k in rest]
+    if cfg["sources"]["sent_mail"]:
+        try:
+            sent = sources.sent_mails(cfg, "", ", ".join(cluster["emails"]), 8, cluster=True)
+        except sources.SourceError as e:
+            errors.append(str(e))
+            sent = []
+        if sent:
+            out += ["", "【我方发出的邮件，旧到新】"]
+            for m in sent:
+                head = f"{m['at']} 发给 {clean.line(m.get('to'), 120)}{about([m.get('to', '')])}"
+                if m.get("body"):
+                    out.append(f"{head}：{q(m['body'], 1500)}")
+                    common.append((m["at"], m["body"]))
+                else:
+                    out.append(f"{head}：发过一封，正文不在本机" + (f"，主题 {q(m['subject'], 200)}" if m.get("subject") else ""))
+    try:
+        mine = sources.convs_of(convs, cluster["emails"], cluster["chats"])
+        msgs = sources.chat_messages_of(cfg, [c["key"] for c in mine][:contacts.MAX_CONTACTS], rc["chat_messages"])
+    except sources.SourceError as e:
+        errors.append(str(e))
+        msgs = []
+    if msgs:
+        out += ["", "【私信原文，旧到新】"]
+        for m in msgs:
+            when = local(m["at"])
+            line = (f"{when:%m-%d %H:%M} " if when else "") + about([m["email"], m["token"]])
+            line += ("我方：" if m["mine"] else "对方：") + (q(m["text"], 700) if m["text"] else "（图片或文件）")
+            if m["zh"]:
+                line += f"\n    译文：{q(m['zh'], 500)}"
+            out.append(line)
+            if m["mine"] and m["text"]:
+                common.append((lg.stamp(when) if when else "", m["text"]))
+    open_items = [(i, kid) for kid in ids for i in book.items("open", kol_id=kid)]
+    out += ["", "【现在挂着的事项】"]
+    out += [f"{q(i['key'], 80)} | 属于 {kid} | {i['kind']} | {'我方欠' if i['owner'] == 'me' else '对方欠'} | "
+            f"截止 {i['due'] or '无'} | 标题 {q(i['title'], 200)} | 当初的依据 {q(i['detail'], 160)}"
+            for i, kid in open_items] or ["（没有）"]
+    since = lg.stamp(now - dt.timedelta(days=30))
+    closed = [(i, kid) for kid in ids for i in book.closed_since(since, kol_id=kid)]
+    if closed:
+        how = {("done", "owner"): "标了做完", ("dropped", "owner"): "说不用做", ("done", "session"): "会话里已办完"}
+        out += ["", "【已经了结的事项】"]
+        out += [f"{q(i['key'], 80)} | 属于 {kid} | 标题 {q(i['title'], 200)} | "
+                f"{how.get((i['status'], i['closed_by']), '自动判断已了结')} | {i['closed'][:10]}" for i, kid in closed]
+    noted = [(n, kid) for kid in ids for n in book.notes(kid)]
+    if noted:
+        out += ["", "【我方对管家说过的话】"] + [f"{n['at']} 关于 {kid}：{q(n['text'], 400)}" for n, kid in noted]
+        for n, kid in noted:
+            if not n["text"].startswith(AUTO_NOTES):
+                (common if kid == cluster["mcn_id"] else member[kid]).append((n["at"], n["text"]))
+    return "\n".join(out), {"common": common, "member": member, "terms": "\n".join(terms), "errors": errors}
+
+
+# where one thing said ends: a mail to an agency often settles several of its KOLs, one sentence each
+SENTENCE = re.compile(r"(?<=[.!?。！？;；])\s+|\n+")
+
+
+def merge_cluster(cfg: dict, book: lg.Ledger, cluster: dict, chosen: list[dict], answer: dict, now: dt.datetime,
+                  ours: dict, quiet: bool = False) -> dict:
+    """The model's verdicts on one cluster, each into the ledger under the member it names (merge does the rest).
+    An item that names nobody on the list, or somebody outside it, is dropped. An item already on the books keeps
+    the member it was filed under. In a cluster of several, a member's item is closed only by our words that name
+    that member (or by that member's own row and notes)."""
+    listed = {m["ID"]: m for m in chosen}
+    mcn = cluster["mcn_id"]
+    allowed = set(listed) | ({mcn} if mcn else set())
+    groups: dict[str, list[dict]] = {}
+    stats = {"created": 0, "closed": 0, "updated": 0, "skipped": 0, "asked": 0}
+    for it in answer.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        key, target = str(it.get("key") or ""), ""
+        head, sep, rest = key.partition(":")
+        if sep and head in allowed:
+            target, key = head, rest
+        elif str(it.get("kol") or "").strip() in allowed:
+            target = str(it.get("kol")).strip()
+        elif not mcn and len(listed) == 1 and not str(it.get("kol") or "").strip():
+            target = next(iter(listed))
+        if not target:
+            stats["skipped"] += 1
+            continue
+        groups.setdefault(target, []).append(dict(it, key=key))
+    alone = len(cluster["members"]) == 1
+    for target, items in groups.items():
+        m = listed.get(target)
+        row = dict(cluster_row(cluster)) if m is None else {"ID": target, "项目": "", "阶段": m["阶段"]}
+        row["KOL"] = contacts.shown_name(cluster, m) if m else row["KOL"]
+        row["_quiet"] = quiet
+        said = list(ours["member"].get(target, []))
+        if m is None or alone:
+            said += ours["common"]
+        else:
+            said += [(at, piece) for at, words in ours["common"] for piece in SENTENCE.split(words)
+                     if contacts.names_in(m["_name"], piece)]
+        got = merge(cfg, book, row, {"items": items}, now, {"said": said, "terms": ours["terms"]})
+        for k in stats:
+            stats[k] += got.get(k, 0)
+    return stats
+
+
+def find_cluster(clusters: list[dict], kol_id: str) -> tuple[dict | None, dict | None]:
+    """(the cluster this id belongs to, the member it is or None for the MCN itself)."""
+    for c in clusters:
+        if kol_id in (c["id"], c["mcn_id"]):
+            return c, (None if c["mcn_id"] else c["members"][0])
+        for m in c["members"]:
+            if m["ID"] == kol_id:
+                return c, m
+    return None, None
+
+
+def read_colleague(cfg: dict) -> dict:
+    """A colleague's sheet (KOL Mail's copy) as the butler's rows and contact clusters, with what each cluster's
+    chats and mails look like now. The sheet itself must be there; the chats and sent mails may each be missing or
+    broken without stopping anything (said in "errors")."""
+    snap, at = sources.todo_sheet(cfg)
+    live = [r for r in contacts.members(snap, cfg["stage_words"]) if r["阶段"] != "结束"]
+    groups = contacts.clusters(live)
+    errors: list[str] = []
+    try:
+        convs = sources.chat_convs(cfg)
+    except sources.SourceError as e:
+        errors.append(f"私信：{e}")
+        convs = []
+    chats: dict[str, dict] = {}
+    sent_at: dict[str, str] = {}
+    stale_rows = list(live)
+    received = sources.received_index(cfg)
+    for c in groups:
+        mine = sources.convs_of(convs, c["emails"], c["chats"])
+        act = {"last": max(x["last"] for x in mine), "count": sum(x["count"] for x in mine)} if mine else None
+        c["mail_last"] = max((m["at"] for a in c["emails"][:contacts.MAX_CONTACTS] for m in received.get(a, [])),
+                             default="")
+        last = ""
+        if cfg["sources"]["sent_mail"] and c["emails"]:
+            try:
+                sent = sources.sent_mails(cfg, "", ", ".join(c["emails"]), 1, cluster=True)
+                last = sent[-1]["at"] if sent else ""
+            except sources.SourceError as e:
+                errors.append(f"发信记录：{e}")
+        news = f"{last}|{c['mail_last']}" if last or c["mail_last"] else ""  # a mail either way may date a prep
+        for i in {c["id"], *contacts.ids_of(c)}:
+            if act:
+                chats[i] = act
+            if news:
+                sent_at[i] = news
+        if c["mcn_id"]:
+            stale_rows.append(cluster_row(c))
+    return {"done": [r for r in live if r["阶段"] == "已谈成"], "talk": [r for r in live if r["阶段"] == "洽谈中"],
+            "books": {}, "attr": None, "closed_on": {}, "held": None, "chats": chats, "sent_at": sent_at,
+            "names": {r["ID"]: r["KOL"] for r in live}, "clusters": groups, "convs": convs,
+            "known": {i for c in groups for i in contacts.ids_of(c)}, "stale_rows": stale_rows, "sheet_at": at,
+            "errors": errors + old_copy(at)}
+
+
+def old_copy(at: str) -> list[str]:
+    """KOL Mail rewrites its copy of the sheet every ten minutes while it runs: one from yesterday or before means
+    the reminders go by an old sheet, and she should know."""
+    try:
+        moment = dt.datetime.fromisoformat(at)
+    except ValueError:
+        return []
+    moment = moment.astimezone().replace(tzinfo=None) if moment.tzinfo else moment
+    if dt.datetime.now() - moment > dt.timedelta(hours=24):
+        return [f"总表快照是 {moment:%m-%d %H:%M} 的，KOL Mail 这一天没读到表，提醒按旧表来的"]
+    return []
+
+
+def cluster_candidates(cfg: dict, book: lg.Ledger, data: dict, now: dt.datetime,
+                       limit: int | None = None) -> list[dict]:
+    """The clusters to look at this round, as candidates() picks single KOLs: material changed, open items not looked
+    at for days, or a cluster too big for one look that is still going round its members."""
+    rc = cfg["review"]
+    horizon = now - dt.timedelta(days=rc["active_days"])
+    stale = now - dt.timedelta(days=rc["recheck_days"])
+    picked = []
+    for c in data["clusters"]:
+        ids = contacts.ids_of(c)
+        chat = data["chats"].get(c["id"])
+        opened = sum(len(book.items("open", kol_id=i)) for i in ids)
+        dealt = any(m["阶段"] == "已谈成" for m in c["members"])
+        active = max([last_active(m, chat) for m in c["members"]]
+                     + [lg.due_moment(c.get("mail_last") or "") or dt.datetime.min])
+        if not dealt:
+            held = bool(opened) or any(m["待办方"] == "我方" for m in c["members"])
+            if active < horizon and not held:
+                continue
+        sig = cluster_sig(book, c, data)
+        seen = book.kv(f"sig:{c['id']}") or {}
+        looked = lg.due_moment(seen.get("at", "")) if seen else None
+        overdue = bool(opened) and (looked is None or looked < stale)
+        if seen.get("sig") == sig and not overdue and not book.kv(f"rot:{c['id']}"):
+            continue
+        picked.append({"cluster": c, "row": cluster_row(c), "sig": sig, "active": active,
+                       "quiet": not dealt and active < horizon})
+    picked.sort(key=lambda x: x["active"], reverse=True)
+    return picked[:limit if limit is not None else rc["per_run"]]
+
+
+def cluster_sig(book: lg.Ledger, cluster: dict, data: dict) -> str:
+    ids = contacts.ids_of(cluster)
+    return signature({"members": [contacts.public(m) for m in cluster["members"]]}, data["chats"].get(cluster["id"]),
+                     [], sum(len(book.notes(i)) for i in ids), data["sent_at"].get(cluster["id"], ""))
+
+
+def cluster_pick(cfg: dict, book: lg.Ledger, cluster: dict) -> tuple[list[dict], list[str]]:
+    hot = {i for i in contacts.ids_of(cluster) if book.items("open", kol_id=i)}
+    seen = book.kv(f"rot:{cluster['id']}")
+    return contacts.pick(cluster, cfg["review"]["cluster_max"], hot, seen if isinstance(seen, list) else [])

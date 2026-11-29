@@ -46,15 +46,20 @@ CLAUDE_PATTERNS = (
 CODEMAKER_PATHS = (USER / ".codemaker" / "bin" / "codemaker.exe",)
 BACKENDS = ("claude", "codemaker")
 BACKEND_FILE_NAME = "backend.json"  # in DATA: which AI she picked the first time (butler.py setup)
+SHEET_SOURCES = ("auto", "kol-sheet", "kol-mail")
 
 # ---------------------------------------------------------------- the only files it reads
-KOL_MAIL_DATA = ROOT / "kol-mail" / "data"
+# KOL Mail's data folder: beside this one (run from its code), or where its installer puts it. The first that exists.
+KOL_MAIL_DATAS = (ROOT / "kol-mail" / "data", USER / "AppData" / "Local" / "kol-mail" / "app" / "data")
+KOL_MAIL_DATA = next((p for p in KOL_MAIL_DATAS if p.is_dir()), KOL_MAIL_DATAS[0])
 PATHS = {
     "popo_state": ROOT / "kol-sheet" / "popo_sync_state.json",
     "chats_db": KOL_MAIL_DATA / "chats.sqlite3",
     "mail_cache_db": KOL_MAIL_DATA / "cache.sqlite3",
     "learning_db": KOL_MAIL_DATA / "learning.sqlite3",
     "mail_index": KOL_MAIL_DATA / "index",
+    # a colleague's sheet as KOL Mail last read it (only the mapped columns), for a computer without kol-sheet
+    "todo_sheet": KOL_MAIL_DATA / "todo_sheet.json",
     "playbook": ROOT / "KOL谈判手册.md",
     "contracts_dir": ROOT / "合同",
     "rules": HOME / "规矩.md",
@@ -67,6 +72,8 @@ YOUTUBE_HOST = "www.youtube.com"  # the one host it may fetch from
 DEFAULTS = {
     # 用哪个 AI：claude（Claude Code）或 codemaker（CodeMaker）。留空就用第一次运行 butler.py setup 时选的
     "llm": {"backend": ""},
+    # 总表从哪读：auto 是有 kol-sheet\kol.py 就用它（固定格式的总表），没有就用 KOL Mail 存的总表快照（同事自己的表）
+    "sheet": {"source": "auto"},
     "models": {"review": "claude-sonnet-5-5", "prep": "claude-opus-5-5", "digest": "claude-sonnet-5-5"},
     # 用 CodeMaker 时的模型，写成 来源/模型（codemaker model-list 能看到有哪些）
     "codemaker_models": {"review": "netease-codemaker/claude-sonnet-5-5", "prep": "netease-codemaker/claude-opus-5-5",
@@ -81,7 +88,12 @@ DEFAULTS = {
               "lead_workdays": 1},
     # 每轮最多复查几位达人；给模型看多少条私信、多少条沟通记录；洽谈中的人多少天没动静就不看
     "review": {"per_run": 12, "parallel": 4, "chat_messages": 60, "log_rows": 40, "active_days": 14,
-               "recheck_days": 3},
+               "recheck_days": 3,
+               # 同一个 MCN 或经纪人对接的几位达人连成一圈一起看，一次最多放进这么多位，其余的下一轮轮着看
+               "cluster_max": 20},
+    # 用 KOL Mail 总表快照时，“阶段”一列里哪些说法算谈成、哪些算结束（结束的人不再提醒），其余都算洽谈中
+    "stage_words": {"dealt": ["已谈成", "谈成", "已合作", "合作中", "已签约", "签约"],
+                    "ended": ["婉拒", "不合作", "已拒绝", "拒绝", "放弃", "已结束"]},
     # 自动备料：哪几类事、离截止几天内才备、每轮最多备几份
     "prep": {"per_run": 3, "within_days": 2,
              "auto_kinds": ["brief", "payee", "pay", "share", "contract", "review", "live", "receipt", "promise", "reply"]},
@@ -122,7 +134,7 @@ RANGES = {
     "nudge.sticky_after_nags": (1, 20), "nudge.plan_size": (1, 10), "nudge.per_item_per_day": (1, 5),
     "nudge.asks_per_day": (0, 10), "nudge.chase_per_day": (0, 10), "nudge.lead_workdays": (0, 5),
     "review.per_run": (0, 30), "review.parallel": (1, 6), "review.chat_messages": (5, 200), "review.log_rows": (5, 200),
-    "review.active_days": (1, 90), "review.recheck_days": (1, 30), "prep.per_run": (0, 10), "prep.within_days": (0, 14),
+    "review.active_days": (1, 90), "review.recheck_days": (1, 30), "review.cluster_max": (1, 50), "prep.per_run": (0, 10), "prep.within_days": (0, 14),
     "backup.keep": (1, 365), "watch.every_hours": (1, 168), "watch.per_run": (0, 30),
     "gsheet.every_minutes": (30, 1440), "gsheet.days": (1, 365), "popo_chats.days": (1, 14),
     "popo_chats.max_messages": (1, 200), "routines[].weekday": (1, 7),
@@ -132,7 +144,7 @@ MODEL = re.compile(r"claude-[a-z0-9][a-z0-9.\-]{1,60}")
 CM_MODEL = re.compile(r"[a-z0-9][a-z0-9.\-]{0,40}/[A-Za-z0-9][A-Za-z0-9._:\-]{0,80}")
 # what each list holds: "str", or the keys (and their types) of each object in it
 LIST_ITEMS = {
-    "prep.auto_kinds": "str", "no_share_projects": "str", "games": "str", "paused_projects": "str",
+    "prep.auto_kinds": "str", "stage_words.dealt": "str", "stage_words.ended": "str", "no_share_projects": "str", "games": "str", "paused_projects": "str",
     "routines": {"key": str, "title": str, "weekday": int, "time": str},
     "popo_chats.sessions": {"id": str, "type": str, "name": str},
 }
@@ -175,6 +187,9 @@ def _clean(default, value, where: str, errors: list[str]):
             if where == "llm" and k == "backend" and out[k] not in ("", *BACKENDS):
                 errors.append(f"llm.backend 只能是 {' 或 '.join(BACKENDS)}，忽略了")
                 out[k] = default[k]
+            if where == "sheet" and k == "source" and out[k] not in SHEET_SOURCES:
+                errors.append(f"sheet.source 只能是 {' 或 '.join(SHEET_SOURCES)}，按 auto 算")
+                out[k] = default[k]
         return out
     if isinstance(default, list):
         spec, out = LIST_ITEMS.get(where, "str"), []
@@ -214,6 +229,13 @@ def chosen_backend(path: Path | None = None) -> str:
     except Exception:  # noqa: BLE001  missing or unreadable: not chosen yet
         return ""
     return value if value in BACKENDS else ""
+
+
+def colleague(cfg: dict) -> bool:
+    """True when the sheet is a colleague's own, read from KOL Mail's copy (todo_sheet.json) instead of kol.py: no K
+    ids, no 沟通记录, no attribution sheet, no bookings."""
+    source = (cfg.get("sheet") or {}).get("source", "auto")
+    return source == "kol-mail" or (source == "auto" and not KOL_PY.is_file())
 
 
 def load(path: Path | None = None) -> dict:
