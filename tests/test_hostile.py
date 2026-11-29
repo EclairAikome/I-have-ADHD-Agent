@@ -254,3 +254,18 @@ def test_the_notes_it_writes_itself_are_not_her_words(cfg, book, material):
     said = [t for _, t in ours["said"]]
     assert "brief 11-27 已经在 Discord 发过" in said and not any(t.startswith("主人标了做完") for t in said)
     assert INJECTION not in "\n".join(said) and "进展摘要" not in "\n".join(said)
+
+
+
+def test_a_share_she_asked_for_in_a_session_is_backed_by_her_own_words(cfg, book, tmp_path):
+    item = book.create(NOW, title="后台配分成比例", kind="share", kol="测试账号", due="2026-11-30", source="session",
+                       detail="11-29 主人在会话里说，测试账号 U1000000001 后台改成 20% 利润分成。")
+    material = "| UID | U1000000001 |\n| 谈定比例 | 20% |\n别留成默认的 5%。"
+    complete = answering(prep={"draft": "", "material": material, "questions": []})
+    done = review.prep_one(cfg, book, item, NOW, complete, tmp_path)
+    asked = done["prep"].split("要主人定的事")[1] if "要主人定的事" in done["prep"] else ""
+    assert "20%" not in asked and "5%" in asked  # hers, and one the model brought in
+    found = book.create(NOW, key="K0001:share", title="后台配分成比例", kind="share", kol_id="", kol="Ana",
+                        source="review", detail="对方说 20% 就行")
+    done = review.prep_one(cfg, book, found, NOW, complete, tmp_path)
+    assert "20%" in done["prep"].split("要主人定的事")[1]  # a review's words are not hers

@@ -323,8 +323,24 @@ def json_of(out: bytes, what: str):
     raise LLMError(f"CodeMaker 的{what}看不懂")
 
 
+CM_STARTS = 3  # tries at starting one CodeMaker command
+
+
+def cm_run(argv: list[str], data: bytes | None, folder: Path, timeout: int, env: dict) -> tuple[int, bytes]:
+    """One CodeMaker command. As it starts, CodeMaker tidies its own log and database folders behind a lock folder
+    (…\\codemaker\\…\\.maintenance\\gate); of two started in the same moment one gives up at once, prints nothing
+    and exits 1 (EEXIST). A command that ended like that, with nothing printed, is started again after a short pause:
+    it never got as far as doing anything."""
+    for attempt in range(CM_STARTS):
+        code, out = run(argv, data, folder, timeout, env)
+        if code == 0 or out.strip() or attempt == CM_STARTS - 1:
+            return code, out
+        time.sleep(1 + attempt + secrets.randbelow(1000) / 1000)
+    return code, out
+
+
 def cm(binary: str, args: list[str], folder: Path, env: dict) -> bytes:
-    return run([binary, "--pure", *args], None, folder, CM_CHECK_TIMEOUT, env)[1]
+    return cm_run([binary, "--pure", *args], None, folder, CM_CHECK_TIMEOUT, env)[1]
 
 
 def check_global_instructions():
@@ -479,8 +495,8 @@ def _codemaker(cfg: dict, binary: str, role: str, system_prompt: str, user_text:
             _cm_mcp["names"] = names
             check_cm_agent(json_of(cm(binary, ["debug", "agent", name], folder, env), "agent"), name, prompt)
             ran = True
-            code, stdout = run([binary, "--pure", "run", "-m", model, "--format", "json", "--dir", str(folder),
-                                "--title", name], user_text.encode("utf-8"), folder, timeout, env)
+            code, stdout = cm_run([binary, "--pure", "run", "-m", model, "--format", "json", "--dir", str(folder),
+                                   "--title", name], user_text.encode("utf-8"), folder, timeout, env)
             events = events_of(stdout)
             sessions = {str(e.get("sessionID")) for e in events if e.get("sessionID")}
             text, finish = verify_cm(events)

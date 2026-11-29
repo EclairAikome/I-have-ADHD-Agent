@@ -460,3 +460,23 @@ def test_a_round_without_an_ai_still_does_everything_else_and_says_why(monkeypat
                                                           "books": {}, "held": {}, "names": {}, "sent_at": {}})
     out = run_butler(monkeypatch, tmp_path, ["work", "--work", "1"])
     assert out["status"] == "ok" and out["errors"][0] == llm.NOT_CHOSEN and out["reviewed"] == []
+
+
+
+def test_a_codemaker_that_gave_up_starting_beside_another_is_started_again(monkeypatch, tmp_path):
+    fake = Fake(monkeypatch, tmp_path)
+    real, failed = fake.run, []
+
+    def busy_once(argv, data, workdir, timeout, env=None):
+        verb = tuple(argv[2:4])
+        if verb not in failed and verb in (("debug", "config"), ("run", "-m")):
+            failed.append(verb)  # EEXIST on ...maintenance\\gate: nothing printed, exit 1
+            return 1, b""
+        return real(argv, data, workdir, timeout, env)
+    monkeypatch.setattr(llm, "run", busy_once)
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    assert complete() == {"a": "ok"} and failed == [("debug", "config"), ("run", "-m")]
+    # one that still prints nothing after its tries is a failed call, said as one
+    monkeypatch.setattr(llm, "run", lambda *a, **k: (1, b""))
+    with pytest.raises(llm.LLMError):
+        complete()

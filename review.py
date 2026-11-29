@@ -647,7 +647,10 @@ def prep_one(cfg: dict, book: lg.Ledger, item: dict, now: dt.datetime, complete,
                                     + "、".join(held), clean.LIMITS["question"]))
     # the values to fill in (a payment, a share) are checked like the draft: they go into a sheet or the back office
     checked = draft + ("\n" + material if item["kind"] in ("pay", "share", "receipt", "trail") else "")
-    money = clean.unbacked_amounts(checked, "\n".join(t for _, t in ours["said"]), ours["terms"])
+    said = [t for _, t in ours["said"]]
+    if item["source"] in ("manual", "session"):  # written down from her own words: its title and source are hers
+        said += [item["title"], item["detail"]]
+    money = clean.unbacked_amounts(checked, "\n".join(said), ours["terms"])
     if money:
         questions.append(clean.line(f"草稿或要填的值里的 {'、'.join(money)} 在主人自己的话和总表里都找不到，发之前核对",
                                     clean.LIMITS["question"]))
