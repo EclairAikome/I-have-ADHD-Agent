@@ -1,0 +1,11 @@
+{
+  "briefs": {
+    "ProjectA": "https://docs.google.com/document/d/your-brief-id/edit"
+  },
+  "backup": {"dir": "", "keep": 30},
+  "sources": {"sent_mail": false},
+  "watch": {"enabled": false},
+  "gsheet": {"enabled": false},
+  "popo_chats": {"enabled": false, "days": 3, "max_messages": 80, "sessions": []},
+  "routines": [{"key": "weekly-report", "title": "交周报", "weekday": 1, "time": "17:00"}]
+}

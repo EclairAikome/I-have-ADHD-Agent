@@ -1,0 +1,7 @@
+config.json
+data/
+日结/
+周复盘/
+__pycache__/
+.pytest_cache/
+*.sqlite3*
