@@ -11,9 +11,20 @@ import json
 import re
 from pathlib import Path
 
-HOME = Path(__file__).resolve().parent          # ...\Documents\KOL自动化\管家
-ROOT = HOME.parent                              # ...\Documents\KOL自动化
-USER = ROOT.parent.parent                       # C:\Users\<主人>，从这份文件的位置推出来，不看环境变量
+HOME = Path(__file__).resolve().parent          # 这个仓库所在的文件夹
+ROOT = HOME.parent                              # 它的上一级，放着 kol-mail、kol-sheet 这些
+
+
+def _user_folder(home: Path) -> Path:
+    """C:\\Users\\<name>, the one above this file: found from where the file lies, however deep, not from any
+    variable. Only a copy outside every user folder falls back to the one Windows names."""
+    for folder in home.parents:
+        if folder.parent.name.lower() == "users" and folder.parent.parent == Path(folder.anchor):
+            return folder
+    return Path.home()
+
+
+USER = _user_folder(HOME)                       # C:\Users\<主人>
 DATA = HOME / "data"
 DIGEST_DIR_NAME = "日结"
 BACKUP_ROOT = ROOT / "备份" / "管家"
@@ -31,6 +42,10 @@ CLAUDE_PATTERNS = (
     USER / "AppData" / "Local" / "Packages" / "Claude_*" / "LocalCache" / "Roaming" / "Claude" / "claude-code" / "*" / "*"
     / "claude.exe",
 )
+# CodeMaker installs itself here (the company installer); PATH has no say, as for Claude Code
+CODEMAKER_PATHS = (USER / ".codemaker" / "bin" / "codemaker.exe",)
+BACKENDS = ("claude", "codemaker")
+BACKEND_FILE_NAME = "backend.json"  # in DATA: which AI she picked the first time (butler.py setup)
 
 # ---------------------------------------------------------------- the only files it reads
 KOL_MAIL_DATA = ROOT / "kol-mail" / "data"
@@ -50,7 +65,12 @@ GSHEET_PAGE = "KOL结算"
 YOUTUBE_HOST = "www.youtube.com"  # the one host it may fetch from
 
 DEFAULTS = {
+    # 用哪个 AI：claude（Claude Code）或 codemaker（CodeMaker）。留空就用第一次运行 butler.py setup 时选的
+    "llm": {"backend": ""},
     "models": {"review": "claude-sonnet-5-5", "prep": "claude-opus-5-5", "digest": "claude-sonnet-5-5"},
+    # 用 CodeMaker 时的模型，写成 来源/模型（codemaker model-list 能看到有哪些）
+    "codemaker_models": {"review": "netease-codemaker/claude-sonnet-5-5", "prep": "netease-codemaker/claude-opus-5-5",
+                         "digest": "netease-codemaker/claude-sonnet-5-5"},
     # 开工、收工小结几点之后出（收工放在下班前，走之前能看到）
     "digest": {"morning": "10:05", "evening": "17:40"},
     # 一次只提一件；两次提醒之间至少隔这么久；一天最多提这么多次；“稍后”默认往后推多久
@@ -109,6 +129,7 @@ RANGES = {
 }
 SLA_RANGE = (0, 60)
 MODEL = re.compile(r"claude-[a-z0-9][a-z0-9.\-]{1,60}")
+CM_MODEL = re.compile(r"[a-z0-9][a-z0-9.\-]{0,40}/[A-Za-z0-9][A-Za-z0-9._:\-]{0,80}")
 # what each list holds: "str", or the keys (and their types) of each object in it
 LIST_ITEMS = {
     "prep.auto_kinds": "str", "no_share_projects": "str", "games": "str", "paused_projects": "str",
@@ -148,6 +169,12 @@ def _clean(default, value, where: str, errors: list[str]):
             if where == "models" and not MODEL.fullmatch(out[k]):
                 errors.append(f"models.{k} 不像模型名，用默认的")
                 out[k] = default[k]
+            if where == "codemaker_models" and not CM_MODEL.fullmatch(out[k]):
+                errors.append(f"codemaker_models.{k} 要写成 来源/模型，用默认的")
+                out[k] = default[k]
+            if where == "llm" and k == "backend" and out[k] not in ("", *BACKENDS):
+                errors.append(f"llm.backend 只能是 {' 或 '.join(BACKENDS)}，忽略了")
+                out[k] = default[k]
         return out
     if isinstance(default, list):
         spec, out = LIST_ITEMS.get(where, "str"), []
@@ -179,6 +206,16 @@ def _ranged(where: str, value, errors: list[str]):
     return value
 
 
+def chosen_backend(path: Path | None = None) -> str:
+    """What butler.py setup wrote down ("" when nothing, or nothing it knows). config.json's llm.backend, when set,
+    goes before it."""
+    try:
+        value = json.loads(Path(path or DATA / BACKEND_FILE_NAME).read_text(encoding="utf-8")).get("backend")
+    except Exception:  # noqa: BLE001  missing or unreadable: not chosen yet
+        return ""
+    return value if value in BACKENDS else ""
+
+
 def load(path: Path | None = None) -> dict:
     """The defaults with config.json's changes on top; the file locations are added from PATHS, never from the file.
     cfg["config_errors"] lists what in config.json was left out."""
@@ -193,6 +230,10 @@ def load(path: Path | None = None) -> dict:
     if not isinstance(raw, dict):
         raw, errors = {}, ["config.json 顶层必须是一个对象，全部用默认值"]
     cfg = _clean(DEFAULTS, raw, "", errors)
+    cfg["llm"]["from"] = "config" if cfg["llm"]["backend"] else ""
+    if not cfg["llm"]["backend"] and path == HOME / "config.json":
+        cfg["llm"]["backend"] = chosen_backend()
+        cfg["llm"]["from"] = "setup" if cfg["llm"]["backend"] else ""
     cfg.update({k: str(v) for k, v in PATHS.items()})
     cfg["config_errors"] = errors
     return cfg

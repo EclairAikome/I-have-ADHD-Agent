@@ -1,4 +1,5 @@
 {
+  "llm": {"backend": ""},
   "briefs": {
     "ProjectA": "https://docs.google.com/document/d/your-brief-id/edit"
   },

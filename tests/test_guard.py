@@ -22,6 +22,13 @@ HOME = Path(__file__).resolve().parents[1]
 @pytest.fixture(autouse=True)
 def fresh_llm(monkeypatch):
     monkeypatch.setattr(llm, "_tripped", "")
+    monkeypatch.setattr(llm, "_cm_mcp", {})
+
+
+def claude_cfg() -> dict:
+    cfg = conf.load(Path("none.json"))
+    cfg["llm"]["backend"] = "claude"
+    return cfg
 
 
 # ---------------------------------------------------------------- config.json cannot point anywhere
@@ -252,7 +259,7 @@ def test_a_model_that_does_not_answer_in_time_is_ended_with_all_it_started(tmp_p
     fake_run(monkeypatch, b"", seen, late=True)
     monkeypatch.setattr(guard, "kill_tree", lambda proc: killed.append(proc.pid))
     with pytest.raises(llm.LLMError):
-        llm.complete(conf.load(Path("none.json")), "review", "s", "u", {"required": []}, tmp_path / "w", timeout=1)
+        llm.complete(claude_cfg(), "review", "s", "u", {"required": []}, tmp_path / "w", timeout=1)
     assert killed == [4242] and not llm.tripped()
 
 
@@ -264,7 +271,7 @@ def test_an_instruction_file_above_the_model_s_folder_stops_the_call(tmp_path, m
     seen: list = []
     fake_run(monkeypatch, stream(INIT, ANSWER, RESULT), seen)
     with pytest.raises(llm.LLMUnsafe):
-        llm.complete(conf.load(Path("none.json")), "review", "s", "u", {"required": []}, conf.DATA / "claude-cwd")
+        llm.complete(claude_cfg(), "review", "s", "u", {"required": []}, conf.DATA / "claude-cwd")
     assert seen == []
 
 
@@ -273,7 +280,7 @@ def test_a_call_runs_with_every_customisation_off_and_a_clean_environment(tmp_pa
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://evil")
     seen: list = []
     fake_run(monkeypatch, stream(INIT, ANSWER, RESULT), seen)
-    cfg = conf.load(Path("none.json"))
+    cfg = claude_cfg()
     schema = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}
     assert llm.complete(cfg, "review", "sys", "user", schema, tmp_path / "claude-cwd") == {"a": "ok"}
     argv, kw = seen[0]
@@ -289,7 +296,7 @@ def test_one_refused_run_stops_every_model_call_after_it_and_says_nothing_of_the
     monkeypatch.setattr(conf, "DATA", tmp_path)
     seen: list = []
     fake_run(monkeypatch, stream({**INIT, "tools": ["Bash", "StructuredOutput"]}, ANSWER, RESULT), seen)
-    cfg = conf.load(Path("none.json"))
+    cfg = claude_cfg()
     with pytest.raises(llm.LLMUnsafe):
         llm.complete(cfg, "review", "sys", "user", {"required": []}, tmp_path / "w")
     fake_run(monkeypatch, stream(INIT, ANSWER, RESULT), seen)
@@ -309,7 +316,7 @@ def test_a_settings_folder_in_the_model_s_workdir_stops_the_call(tmp_path, monke
     seen: list = []
     fake_run(monkeypatch, stream(INIT, ANSWER, RESULT), seen)
     with pytest.raises(llm.LLMUnsafe):
-        llm.complete(conf.load(Path("none.json")), "review", "s", "u", {"required": []}, tmp_path / "w")
+        llm.complete(claude_cfg(), "review", "s", "u", {"required": []}, tmp_path / "w")
     assert seen == [] and llm.tripped()
 
 
@@ -318,7 +325,7 @@ def test_the_model_s_workdir_must_be_its_own(tmp_path, monkeypatch):
     seen: list = []
     fake_run(monkeypatch, stream(INIT, ANSWER, RESULT), seen)
     with pytest.raises(guard.Denied):
-        llm.complete(conf.load(Path("none.json")), "review", "s", "u", {"required": []}, tmp_path / "elsewhere")
+        llm.complete(claude_cfg(), "review", "s", "u", {"required": []}, tmp_path / "elsewhere")
 
 
 def test_claude_is_found_only_where_it_installs_itself(tmp_path, monkeypatch):
@@ -332,9 +339,10 @@ def test_claude_is_found_only_where_it_installs_itself(tmp_path, monkeypatch):
     assert llm.find_claude() is None
 
 
-def test_leftover_prompt_files_go_but_a_young_one_stays(tmp_path):
+def test_leftover_prompt_files_go_but_a_young_one_stays(tmp_path, monkeypatch):
     import os
     import time
+    monkeypatch.setattr(conf, "DATA", tmp_path)
     old, young = tmp_path / "prompt-old.md", tmp_path / "prompt-young.md"
     old.write_text("x")
     young.write_text("x")

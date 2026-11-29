@@ -12,6 +12,7 @@
   butler.py digest --which morning|evening   马上出一份小结。
   butler.py stats --days 7        这段时间记了多少、清了多少、哪类事拖得久。
   butler.py notice --title … --line1 …   让桌宠说一句。
+  butler.py setup [--arg codemaker|claude]   选用哪个 AI（第一次在终端里运行任何命令时也会问），先试调用一次再记下。
 """
 
 from __future__ import annotations
@@ -106,7 +107,94 @@ def cmd_list(cfg, book, now, args) -> dict:
             "closed_today": [shown(i, now) for i in closed],
             "digests": digests, "badge": nudge.badge(cfg, book, now), "focus_until": lg.stamp(focus) if focus else "",
             "work": book.kv("work_last") or {}, "backup": book.kv("backup") or {}, "now": lg.stamp(now),
-            "config_errors": cfg["config_errors"]}
+            "config_errors": cfg["config_errors"], "ai": ai_state(cfg)}
+
+
+def ai_state(cfg) -> dict:
+    backend = llm.backend_of(cfg)
+    return {"backend": backend, "label": llm.LABEL.get(backend, ""), "missing": "" if backend else llm.NOT_CHOSEN}
+
+
+# ---------------------------------------------------------------- which AI (asked once, like KOL Mail's installer)
+
+CHECK_TASK = "这是一次连通检查，不用看材料。只回答一个 JSON 对象，ok 写 ok。"
+CHECK_SCHEMA = {"type": "object", "properties": {"ok": {"type": "string"}}, "required": ["ok"]}
+LOGIN_HINT = {"claude": "没登录的话，在 PowerShell 运行 claude，输入 /login 登录后再选一次",
+              "codemaker": "没登录的话，在 PowerShell 运行 codemaker auth login；在家办公的先连上公司 VPN，再选一次"}
+
+
+def interactive() -> bool:
+    try:
+        return sys.stdin.isatty() and sys.stderr.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def say(text: str):
+    sys.stderr.write(text + "\n")
+    sys.stderr.flush()
+
+
+def ask_backend(cfg, found: dict) -> str:
+    have = [llm.LABEL[b] for b in conf.BACKENDS if found[b]]
+    say("管家要用一个 AI 来复查、备料和写小结。检测到：" + ("、".join(have) if have else "都没有"))
+    default = llm.backend_of(cfg) or ("codemaker" if found["codemaker"] else "claude")
+    for _ in range(5):
+        try:
+            answer = input(f"用哪个 AI？输入 codemaker 或 claude（直接回车用 {default}）：").strip().lower() or default
+        except EOFError:
+            return ""
+        if answer in conf.BACKENDS:
+            return answer
+        say("只认 codemaker 或 claude")
+    return ""
+
+
+def asked_lately(now: dt.datetime) -> bool:
+    try:
+        asked = json.loads((conf.DATA / conf.BACKEND_FILE_NAME).read_text(encoding="utf-8")).get("asked")
+    except Exception:  # noqa: BLE001  never asked
+        return False
+    moment = lg.due_moment(str(asked or ""))
+    return moment is not None and now - moment < dt.timedelta(hours=24)
+
+
+def note_asked(now: dt.datetime):
+    path = guard.must_be_under(conf.DATA / conf.BACKEND_FILE_NAME)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"backend": "", "asked": lg.stamp(now)}, ensure_ascii=False), encoding="utf-8")
+
+
+def cmd_setup(cfg, book, now, args) -> dict:
+    """Pick the AI, try it with one tiny call, and write the choice down (data\\backend.json). config.json's
+    llm.backend, when she set one, still goes first."""
+    found = {b: llm.find(b) for b in conf.BACKENDS}
+    choice = (args.arg or str(args.payload.get("backend") or "")).strip().lower()
+    if not choice and interactive():
+        choice = ask_backend(cfg, found)
+    if choice not in conf.BACKENDS:
+        return {"status": "error", "error": "要选用哪个 AI：butler.py setup --arg codemaker 或 --arg claude",
+                "found": {b: bool(p) for b, p in found.items()}}
+    if not found[choice]:
+        where = r"%USERPROFILE%\.codemaker\bin" if choice == "codemaker" else "官方安装器装的位置"
+        return {"status": "error", "backend": choice, "error": f"找不到 {llm.LABEL[choice]} 命令行（只在{where}找）"}
+    if interactive():
+        say(f"正在用 {llm.LABEL[choice]} 试调用一次，大约要半分钟……")
+    trial = {**cfg, "llm": {"backend": choice, "from": "setup"}}
+    try:
+        args.complete(trial, "digest", CHECK_TASK, "检查", CHECK_SCHEMA, conf.DATA / "claude-cwd", timeout=240)
+    except llm.LLMError as e:
+        return {"status": "error", "backend": choice,
+                "error": f"{llm.LABEL[choice]} 试调用没成功：{e}。{LOGIN_HINT[choice]}"}
+    path = guard.must_be_under(conf.DATA / conf.BACKEND_FILE_NAME)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"backend": choice, "at": lg.stamp(now)}, ensure_ascii=False), encoding="utf-8")
+    out = {"status": "ok", "backend": choice, "label": llm.LABEL[choice]}
+    if (cfg.get("llm") or {}).get("from") == "config" and cfg["llm"]["backend"] != choice:
+        out["note"] = f"config.json 里的 llm.backend 写的是 {cfg['llm']['backend']}，它优先，要换得改 config.json"
+    if interactive():
+        say(f"好了，管家以后用 {llm.LABEL[choice]}。" + out.get("note", ""))
+    return out
 
 
 def cmd_now(cfg, book, now, args) -> dict:
@@ -315,6 +403,9 @@ def cmd_work(cfg, book, now, args) -> dict:
     book.set_kv("work_lock", lg.stamp(now))
     out: dict = {"status": "ok", "errors": [], "reviewed": [], "prepared": [], "digests": []}
     working = args.work == 1
+    if args.complete is llm.complete and not llm.backend_of(cfg):  # no AI picked yet: the rest still runs
+        args.no_llm = True
+        out["errors"].append(llm.NOT_CHOSEN)
     try:
         if not args.no_llm:  # what she is waiting for comes first, before the sheet is even read
             run_preps(cfg, book, now, args.complete, out, asked_only=True)
@@ -374,7 +465,7 @@ def cmd_review(cfg, book, now, args) -> dict:
 
 
 COMMANDS = {"tick": cmd_tick, "work": cmd_work, "list": cmd_list, "now": cmd_now, "add": cmd_add, "act": cmd_act,
-            "notice": cmd_notice, "stats": cmd_stats, "digest": cmd_digest, "review": cmd_review}
+            "notice": cmd_notice, "stats": cmd_stats, "digest": cmd_digest, "review": cmd_review, "setup": cmd_setup}
 
 
 def main(argv: list[str] | None = None, now: dt.datetime | None = None, complete=None) -> int:
@@ -417,6 +508,15 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None, complete
     try:
         now = now or dt.datetime.now()
         daily_backup(cfg, book, now)
+        if args.command != "setup" and not llm.backend_of(cfg) and not args.stdin and interactive() \
+                and not asked_lately(now):
+            # the first time she runs it herself in a terminal, it asks which AI (in the background it never asks);
+            # a question left unanswered, or a choice that did not work, is not asked again for a day
+            said = cmd_setup(cfg, book, now, args)
+            if said.get("status") != "ok":
+                say(said.get("error", "") + "。明天再问，想现在选就运行 python butler.py setup")
+                note_asked(now)
+            cfg = conf.load()
         return emit(COMMANDS[args.command](cfg, book, now, args))
     except Exception as e:  # noqa: BLE001  the caller always gets JSON back
         return emit({"status": "error", "error": f"{type(e).__name__}: {e}"})

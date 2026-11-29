@@ -25,7 +25,14 @@ class Denied(Exception):
 
 # ---------------------------------------------------------------- environment of the programs it starts
 
-OWN_ENV = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY"}  # what the butler may set itself, besides PYTHONIOENCODING
+# CodeMaker's own switches, each turning one of its extras off (and the same under the opencode names it still reads)
+CM_OFF = tuple(f"{p}_{s}" for p in ("CODEMAKER", "OPENCODE") for s in (
+    "DISABLE_PROJECT_CONFIG", "DISABLE_CLAUDE_CODE", "DISABLE_CLAUDE_CODE_PROMPT", "DISABLE_CLAUDE_CODE_SKILLS",
+    "DISABLE_EXTERNAL_SKILLS", "DISABLE_DEFAULT_PLUGINS", "DISABLE_FAST_CONTEXT", "DISABLE_AUTOUPDATE", "DISABLE_SHARE",
+    "DISABLE_LSP_DOWNLOAD"))
+CM_CONFIG = ("CODEMAKER_CONFIG", "OPENCODE_CONFIG")  # the agent file it writes for one call, in its own folders
+# what the butler may set itself, besides PYTHONIOENCODING
+OWN_ENV = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY", "GIT_TERMINAL_PROMPT", "GCM_INTERACTIVE", *CM_OFF, *CM_CONFIG}
 
 
 def child_env(extra: dict | None = None) -> dict:
@@ -41,7 +48,9 @@ def child_env(extra: dict | None = None) -> dict:
     for k, v in (extra or {}).items():
         if k not in OWN_ENV:
             raise Denied(f"不许给子进程设 {k}")
-        env[k] = str(v)
+        if k in CM_CONFIG and not str(v).endswith(".json"):
+            raise Denied(f"{k} 只能指向管家自己写的 json")
+        env[k] = str(must_be_under(v)) if k in CM_CONFIG else str(v)
     return env
 
 
