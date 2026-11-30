@@ -27,6 +27,7 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import json
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -167,7 +168,46 @@ def cmd_list(cfg, book, now, args) -> dict:
             "digests": digests, "badge": nudge.badge(cfg, book, now), "focus_until": lg.stamp(focus) if focus else "",
             "work": book.kv("work_last") or {}, "backup": book.kv("backup") or {}, "now": lg.stamp(now),
             "config_errors": cfg["config_errors"], "ai": ai_state(cfg),
-            "sheet": "kol-mail" if conf.colleague(cfg) else "kol-sheet", "version": conf.VERSION}
+            "sheet": "kol-mail" if conf.colleague(cfg) else "kol-sheet", "version": conf.VERSION,
+            "summaries": recent_summaries(now)}
+
+
+SUMMARY_DAYS = 14
+SUMMARY_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})-(开工|收工)\.md|周复盘-(\d{4}-W\d{2})\.md")
+
+
+def recent_summaries(now: dt.datetime, days: int = SUMMARY_DAYS) -> list[dict]:
+    """The opening and closing summaries and weekly look backs of the last `days` days, newest first, from the files
+    the butler wrote into 日结 itself: so one that popped up and was clicked away can be read again any time."""
+    folder = conf.HOME / conf.DIGEST_DIR_NAME
+    since = (now.date() - dt.timedelta(days=days - 1)).isoformat()
+    out = []
+    try:
+        files = sorted(folder.iterdir()) if folder.is_dir() else []
+    except OSError:
+        return []
+    for path in files:
+        m = SUMMARY_NAME.fullmatch(path.name)
+        if not m or not path.is_file():
+            continue
+        if m[1]:
+            day, title = m[1], f"{m[2]}小结"
+        else:
+            day = dt.datetime.fromtimestamp(path.stat().st_mtime).date().isoformat()
+            title = f"周复盘 {m[3]}"
+        if day < since:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")[:8000]
+        except (OSError, UnicodeDecodeError):
+            continue
+        body = re.sub(r"\A#[^\n]*\n+", "", text)  # the file's own first heading: the page gives one of its own
+        order = {"收工小结": 0, "开工小结": 1}.get(title, 2)
+        out.append({"id": path.stem, "day": day, "title": title, "body": body, "_order": order})
+    out.sort(key=lambda s: (s["day"], -s["_order"]), reverse=True)
+    for s in out:
+        s.pop("_order")
+    return out
 
 
 def ai_state(cfg) -> dict:

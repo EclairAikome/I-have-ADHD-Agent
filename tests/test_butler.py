@@ -500,3 +500,21 @@ def test_a_ledger_whose_reaction_column_is_still_called_by_opens_and_takes_react
     assert [r["who"] for r in book.reactions_since("0000")] == ["owner", "session"]
     book.close()
     lg.Ledger(path).close()  # a second open finds nothing left to rename
+
+
+def test_summaries_of_the_last_two_weeks_can_be_read_again(monkeypatch, tmp_path):
+    folder = tmp_path / "日结"
+    folder.mkdir()
+    (folder / "2026-11-27-开工.md").write_text("# 2026-11-27 开工小结\n\n**先付款**\n\n## 今天先做这三件\n1. 付款\n",
+                                            encoding="utf-8")
+    (folder / "2026-11-27-收工.md").write_text("# 2026-11-27 收工小结\n\n清了两件\n", encoding="utf-8")
+    (folder / "2026-11-01-开工.md").write_text("# 太早了\n", encoding="utf-8")
+    (folder / "周复盘-2026-W48.md").write_text("# 周复盘\n\n按时 2/3\n", encoding="utf-8")
+    (folder / "笔记.md").write_text("不是小结\n", encoding="utf-8")
+    listed = run(monkeypatch, tmp_path, ["list"])
+    got = [(s["day"], s["title"]) for s in listed["summaries"]]
+    assert ("2026-11-27", "收工小结") in got and ("2026-11-27", "开工小结") in got
+    assert got.index(("2026-11-27", "收工小结")) < got.index(("2026-11-27", "开工小结"))
+    assert not any(d == "2026-11-01" for d, _ in got) and any(t.startswith("周复盘") for _, t in got)
+    first = next(s for s in listed["summaries"] if s["title"] == "开工小结")
+    assert first["body"].startswith("**先付款**") and first["id"] == "2026-11-27-开工"

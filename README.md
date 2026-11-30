@@ -28,18 +28,24 @@ I have ADHD Agent（下文叫“管家”）是给 KOL 商务用的提醒 agent�
 
 ```text
 请帮我安装 I have ADHD Agent（KOL 提醒管家），仓库是 https://github.com/EclairAikome/I-have-ADHD-Agent 。
-1. 把仓库克隆到我的工作目录下（用 kol-sheet 的话放在 kol-sheet 旁边），文件夹叫「管家」。
+1. 把仓库克隆到我的家目录下（Windows 是 C:\Users\<我的名字>，Mac 是 /Users/<我的名字>），文件夹叫「管家」。用 kol-sheet 的，放在 kol-sheet 旁边。
 2. 读一遍仓库里的 README.md 和 skill/SKILL.md，把 skill/SKILL.md 装成你的技能，以后我说“记一下”“现在该干嘛”“我还欠谁什么”就照它做。
 3. 核对依赖：Python 3.10 以上、KOL Mail、CodeMaker 或 Claude Code。没有 kol-sheet 的，确认 KOL Mail 设置里已经连上我自己的总表、对应好列（“阶段”“方案/条件”两列有就对上）。缺什么先告诉我，不要自己装别的东西。
 4. 用 kol-sheet 的，打开 conf.py 把 SHEET_PYTHON 改成这台电脑上装了 pywin32 的 Python。没有 kol-sheet 的这一步跳过。别的地方不要改。
 5. 把 config.example.json 复制成 config.json。
-6. 在 KOL Mail 的 settings.json 里把 todo.command 设成 ["<python 的完整路径>", "<管家文件夹里 butler.py 的完整路径>"]，然后重启 KOL Mail。Windows 上 settings.json 在 KOL Mail 的 data 文件夹里。Mac 上它在 ~/Library/Application Support/kol-mail/app/data/settings.json，python 用 ~/Library/Application Support/kol-mail/venv/bin/python，重启用 launchctl kickstart -k gui/$(id -u)/local.kolmail。
+6. 重启 KOL Mail。新版 KOL Mail 会自己在家目录、文稿、桌面下找「管家」或「I-have-ADHD-Agent」文件夹，找到就接上，待办页自动出现，不用改设置。KOL Mail 是旧版、或者管家放在别处的，在 KOL Mail 的 settings.json 里把 todo.command 设成 ["<python 的完整路径>", "<管家文件夹里 butler.py 的完整路径>"]（doctor 的 todo_command 一项就是该填的值）。Windows 上 settings.json 在 KOL Mail 的 data 文件夹里。Mac 上它在 ~/Library/Application Support/kol-mail/app/data/settings.json，重启用 launchctl kickstart -k gui/$(id -u)/local.kolmail。
 7. 引导我在终端（Windows 是 PowerShell）里进到管家文件夹，运行 python butler.py setup（Mac 上是 python3），选 CodeMaker 或 Claude Code，确认试调用通过。
 ```
 
 ## 更新和自检
 
-在管家文件夹里运行 `git pull` 更新。Mac 和 Windows 的位置管家自己会认，不用改 `conf.py`。以前照旧版安装提示改过 `conf.py` 的，`git pull` 会被本地改动挡住，先运行 `git checkout -- conf.py` 丢掉那处改动再拉。
+新版 KOL Mail 每天替管家做两件事：
+- 自动更新到最新的 Release。只认发版标签，不跟 main，只用快进。本地只改过 `conf.py` 的会先恢复原样；改过别的文件就不更新，报给维护的人。更新完自检不对，会退回原来的版本。
+- 跑一次自检。自检发现的问题，还有管家平时出的错，会经 KOL Mail 的反馈机器人报给维护的人。报告不带日志，邮箱打码。
+
+只有从这个公开仓库 clone 的副本会被自动更新和上报。
+
+想手动更新，在管家文件夹里运行 `git pull`。Mac 和 Windows 的位置管家自己会认，不用改 `conf.py`。以前照旧版安装提示改过 `conf.py` 的，`git pull` 会被本地改动挡住，先运行 `git checkout -- conf.py` 丢掉那处改动再拉。
 
 更新完运行 `python butler.py doctor`（Mac 上是 `python3`）。它只读不写，会列出：
 - 版本号，可以拿来和最新 Release 对；
@@ -54,7 +60,7 @@ I have ADHD Agent（下文叫“管家”）是给 KOL 商务用的提醒 agent�
 装好以后基本不用管它。
 
 - 工作时间里桌宠会冒出提醒，一次一件，带“做完了”“稍后”“帮我做”三个按钮。点“帮我做”，管家会把这件事的消息草稿和要填的值备好。
-- KOL Mail 页面右上的“待办”是完整清单，开工和收工各有一段小结，告诉你先做哪几件。
+- KOL Mail 页面右上的“待办”是完整清单，开工和收工各有一段小结，告诉你先做哪几件。弹窗点掉了也没关系，待办页左栏最上面的“小结”能翻回近两周的开工、收工小结和周复盘。
 - 在 AI 会话里直接说话就行，比如“记一下，周五前给 Ana 回报价”“现在该干嘛”“我还欠谁什么”“Ana 的合同我发了”“专注一小时”。
 - 想换 AI，在管家文件夹里运行 `python butler.py setup`。
 - 没用 kol-sheet 的，管家按邮箱和聊天账号认人。同一个 MCN 或经纪人对接的几位达人会放在一起看，每件事记在具体那位名下，MCN 自己的事单独记。没在 KOL Mail 里接 Telegram 或 Discord 的，管家只看邮件，别的照常。
