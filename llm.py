@@ -30,6 +30,7 @@ import os
 import re
 import secrets
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -38,13 +39,21 @@ import guard
 
 ALLOWED_TOOLS = {"StructuredOutput"}
 MAX_TURNS = 2
-BUDGET_USD = {"review": 0.5, "prep": 2.0, "digest": 0.5, "translate": 0.5, "inner": 0.5}
+BUDGET_USD = {"review": 0.5, "prep": 2.0, "digest": 0.5, "translate": 0.5, "inner": 0.5, "eval": 0.5, "dream": 2.0}
+# roles that borrow another role's model: a rerun of the question bank is a review; the weekly look back thinks hard
+ROLE_MODEL = {"eval": "review", "dream": "prep"}
+
+
+def model_role(role: str, models: dict) -> str:
+    role = ROLE_MODEL.get(role, role)
+    return role if role in models else "digest"
 # settings and instruction files either command line would pick up from its working folder or a folder above it
 INSTRUCTION_FILES = ("CLAUDE.md", "CLAUDE.local.md", ".mcp.json", "AGENTS.md", ".codemaker", ".opencode",
                      "codemaker.json", "codemaker.jsonc", "opencode.json", "opencode.jsonc")
 FORBIDDEN_IN_WORKDIR = (".claude", *INSTRUCTION_FILES)
 LABEL = {"claude": "Claude Code", "codemaker": "CodeMaker"}
 NOT_CHOSEN = "还没选用哪个 AI。在 PowerShell 里进到管家的文件夹，运行 python butler.py setup 选 Claude Code 或 CodeMaker"
+_usage_lock = threading.Lock()  # reviews run side by side: one line at a time (the weekly budget reads them)
 _tripped = ""  # a safety check failed in this process: no more model calls until the next round
 
 
@@ -72,13 +81,19 @@ def backend_of(cfg: dict) -> str:
 
 def find_claude() -> str | None:
     """Only from the fixed places Claude Code installs itself into; PATH and the settings have no say."""
-    found = [p for pattern in conf.CLAUDE_PATTERNS for p in glob.glob(str(pattern)) if Path(p).is_file()]
+    found = [p for pattern in conf.CLAUDE_PATTERNS for p in glob.glob(str(pattern)) if runnable(p)]
     return max(found, key=os.path.getmtime) if found else None
 
 
+def runnable(path) -> bool:
+    """A file there, and on a Mac one that may be run (a stray file of that name with no x bit is not a program)."""
+    return Path(path).is_file() and (conf.WINDOWS or os.access(path, os.X_OK))
+
+
 def find_codemaker() -> str | None:
-    """Only where the company installer puts it; PATH and the settings have no say."""
-    return next((str(p) for p in conf.CODEMAKER_PATHS if Path(p).is_file()), None)
+    """Only where the company installer puts it (on a Mac also Homebrew's and /usr/local's bin); PATH and the
+    settings have no say."""
+    return next((str(p) for p in conf.CODEMAKER_PATHS if runnable(p)), None)
 
 
 def find(backend: str) -> str | None:
@@ -233,7 +248,7 @@ def complete(cfg: dict, role: str, system_prompt: str, user_text: str, schema: d
 
 def _claude(cfg: dict, binary: str, role: str, system_prompt: str, user_text: str, schema: dict, workdir: Path,
             timeout: int) -> dict:
-    model = cfg["models"][role if role in cfg["models"] else "digest"]
+    model = cfg["models"][model_role(role, cfg["models"])]
     prompt_file = guard.must_be_under(workdir / f"prompt-{secrets.token_hex(6)}.md")
     prompt_file.write_text(system_prompt, encoding="utf-8")
     try:
@@ -469,7 +484,7 @@ def forget(binary: str, folder: Path, env: dict, sessions: set, title: str):
 def _codemaker(cfg: dict, binary: str, role: str, system_prompt: str, user_text: str, schema: dict, workdir: Path,
                timeout: int) -> dict:
     models = cfg["codemaker_models"]
-    model = models[role if role in models else "digest"]
+    model = models[model_role(role, models)]
     prompt = safe_prompt(system_prompt + CM_FORMAT.format(schema=json.dumps(schema, ensure_ascii=False)))
     if len(prompt) + len(user_text) > CM_MAX_CHARS:
         raise LLMError("材料太长，这次不调模型")
@@ -570,7 +585,7 @@ def log_usage(path: Path, role: str, model: str, tokens_in, tokens_out, cost):
     line = {"at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "role": role, "model": model,
             "in": tokens_in, "out": tokens_out, "cost": cost}
     try:
-        with open(guard.must_be_under(path), "a", encoding="utf-8") as f:
+        with _usage_lock, open(guard.must_be_under(path), "a", encoding="utf-8") as f:
             f.write(json.dumps(line, ensure_ascii=False) + "\n")
     except (OSError, guard.Denied):
         pass

@@ -7,8 +7,10 @@ config.json 只能调节奏、开关和名单，而且只认下面 DEFAULTS 里�
 from __future__ import annotations
 
 import copy
+import glob
 import json
 import re
+import sys
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parent          # 这个仓库所在的文件夹
@@ -30,27 +32,69 @@ DIGEST_DIR_NAME = "日结"
 BACKUP_ROOT = ROOT / "备份" / "管家"
 
 # ---------------------------------------------------------------- the only programs it starts
-SHEET_PYTHON = Path(r"C:\Program Files\Python313\python.exe")
+WINDOWS = sys.platform == "win32"
+
+
+def program_places(user: Path, windows: bool) -> dict:
+    """Where each program installs itself on Windows or on a Mac. Only these places: PATH and the settings have no
+    say. Claude Code and CodeMaker are looked for among all their places (claude: the newest file wins); node and
+    popo-cli go in pairs, popo-cli under the same prefix as the node that runs it."""
+    if windows:
+        node_dir = user / "AppData" / "Local" / "nodejs"
+        return {
+            "claude": (user / ".local" / "bin" / "claude.exe",
+                       user / "AppData" / "Roaming" / "Claude" / "claude-code" / "*" / "*" / "claude.exe",
+                       user / "AppData" / "Local" / "Packages" / "Claude_*" / "LocalCache" / "Roaming" / "Claude"
+                       / "claude-code" / "*" / "*" / "claude.exe"),
+            "codemaker": (user / ".codemaker" / "bin" / "codemaker.exe",),
+            "node": ((node_dir / "node.exe", node_dir / "node_modules" / "@popo" / "cli" / "bin" / "popo.js"),),
+            "kol_mail_data": (user / "AppData" / "Local" / "kol-mail" / "app" / "data",),
+        }
+    support = user / "Library" / "Application Support"
+    prefixes = [Path("/opt/homebrew"), Path("/usr/local")]
+    prefixes += sorted((Path(p).parent.parent for p in glob.glob(str(user / ".nvm" / "versions" / "node" / "*"
+                                                                            / "bin" / "node"))), reverse=True)
+    return {
+        # the same places KOL Mail looks: native installer, Homebrew, npm's usual prefixes, the desktop app's CLI
+        "claude": (user / ".local" / "bin" / "claude", user / ".claude" / "local" / "claude",
+                   Path("/opt/homebrew/bin/claude"), Path("/usr/local/bin/claude"),
+                   user / ".npm-global" / "bin" / "claude", user / ".nvm" / "versions" / "node" / "*" / "bin" / "claude",
+                   support / "Claude" / "claude-code" / "*" / "claude",
+                   support / "Claude" / "claude-code" / "*" / "*" / "claude",
+                   support / "Claude" / "claude-code" / "*" / "claude.app" / "Contents" / "MacOS" / "claude"),
+        "codemaker": (user / ".codemaker" / "bin" / "codemaker", user / ".local" / "bin" / "codemaker",
+                      Path("/opt/homebrew/bin/codemaker"), Path("/usr/local/bin/codemaker")),
+        "node": tuple((p / "bin" / "node", p / "lib" / "node_modules" / "@popo" / "cli" / "bin" / "popo.js")
+                      for p in prefixes),
+        "kol_mail_data": (support / "kol-mail" / "app" / "data",),
+    }
+
+
+def node_and_popo(pairs) -> tuple[Path, Path]:
+    """The first node that has popo-cli beside it; failing that the first node there is; failing that the first."""
+    pairs = list(pairs)
+    for node, popo in pairs:
+        if node.is_file() and popo.is_file():
+            return node, popo
+    return next(((n, p) for n, p in pairs if n.is_file()), pairs[0])
+
+
+PLACES = program_places(USER, WINDOWS)
+SHEET_PYTHON = Path(r"C:\Program Files\Python313\python.exe")  # kol-sheet: only on the owner's Windows computer
 KOL_PY = ROOT / "kol-sheet" / "kol.py"
-NODE = USER / "AppData" / "Local" / "nodejs" / "node.exe"
-POPO_JS = USER / "AppData" / "Local" / "nodejs" / "node_modules" / "@popo" / "cli" / "bin" / "popo.js"
+NODE, POPO_JS = node_and_popo(PLACES["node"])
 SYSTEM32 = Path(r"C:\Windows\System32")
 TASKKILL = SYSTEM32 / "taskkill.exe"
-CLAUDE_PATTERNS = (
-    USER / ".local" / "bin" / "claude.exe",
-    USER / "AppData" / "Roaming" / "Claude" / "claude-code" / "*" / "*" / "claude.exe",
-    USER / "AppData" / "Local" / "Packages" / "Claude_*" / "LocalCache" / "Roaming" / "Claude" / "claude-code" / "*" / "*"
-    / "claude.exe",
-)
+CLAUDE_PATTERNS = PLACES["claude"]
 # CodeMaker installs itself here (the company installer); PATH has no say, as for Claude Code
-CODEMAKER_PATHS = (USER / ".codemaker" / "bin" / "codemaker.exe",)
+CODEMAKER_PATHS = PLACES["codemaker"]
 BACKENDS = ("claude", "codemaker")
 BACKEND_FILE_NAME = "backend.json"  # in DATA: which AI she picked the first time (butler.py setup)
 SHEET_SOURCES = ("auto", "kol-sheet", "kol-mail")
 
 # ---------------------------------------------------------------- the only files it reads
 # KOL Mail's data folder: beside this one (run from its code), or where its installer puts it. The first that exists.
-KOL_MAIL_DATAS = (ROOT / "kol-mail" / "data", USER / "AppData" / "Local" / "kol-mail" / "app" / "data")
+KOL_MAIL_DATAS = (ROOT / "kol-mail" / "data", *PLACES["kol_mail_data"])
 KOL_MAIL_DATA = next((p for p in KOL_MAIL_DATAS if p.is_dir()), KOL_MAIL_DATAS[0])
 PATHS = {
     "popo_state": ROOT / "kol-sheet" / "popo_sync_state.json",
@@ -124,6 +168,13 @@ DEFAULTS = {
     "popo_chats": {"enabled": False, "days": 3, "max_messages": 80, "sessions": []},
     # 每周例行事：[{"key": "weekly-report", "title": "交周报", "weekday": 1, "time": "17:00"}]，weekday 1 是周一
     "routines": [],
+    # ---- Telegram 提醒机器人。owner_id 是主人 Telegram 账号的数字 ID，只认她一个人
+    # 工作日 hours 之间、离开电脑 away_minutes 分钟以上，提醒改走 Telegram；下班后只发收工小结
+    "telegram": {"enabled": False, "owner_id": 0, "hours": ["10:00", "19:00"], "away_minutes": 10},
+    # ---- 测评：每周重跑题库最多花多少美元（六成给重跑，其余给做梦回放提议），每轮 work 最多跑几道，周五几点起跑
+    "eval": {"enabled": True, "weekly_usd": 2.0, "baseline_share": 0.6, "per_round": 10, "start_time": "12:00"},
+    # ---- 做梦：每周一开工前回看上一周，出成长报告和改规矩的提议（提议要主人点采纳才生效）
+    "dream": {"enabled": True, "max_proposals": 3, "zombie_days": 30, "max_zombies": 5, "replay_cases": 12},
 }
 
 # maps whose keys are hers to choose (project name -> brief link)
@@ -138,7 +189,16 @@ RANGES = {
     "backup.keep": (1, 365), "watch.every_hours": (1, 168), "watch.per_run": (0, 30),
     "gsheet.every_minutes": (30, 1440), "gsheet.days": (1, 365), "popo_chats.days": (1, 14),
     "popo_chats.max_messages": (1, 200), "routines[].weekday": (1, 7),
+    "telegram.away_minutes": (3, 120), "eval.per_round": (1, 30), "eval.weekly_usd": (0, 10),
+    "eval.baseline_share": (0.1, 0.9), "dream.max_proposals": (0, 5), "dream.zombie_days": (7, 120),
+    "dream.max_zombies": (0, 10), "dream.replay_cases": (0, 40),
 }
+# the only settings the weekly look back may propose to change (data\tuning.json), each within RANGES
+TUNABLE = ("nudge.renag_minutes", "nudge.max_per_day", "nudge.snooze_minutes", "nudge.sticky_after_nags",
+           "nudge.plan_size", "nudge.per_item_per_day", "nudge.asks_per_day", "nudge.chase_per_day",
+           "nudge.lead_workdays", "telegram.away_minutes")
+TUNING_FILE_NAME = "tuning.json"
+CLOCK = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 SLA_RANGE = (0, 60)
 MODEL = re.compile(r"claude-[a-z0-9][a-z0-9.\-]{1,60}")
 CM_MODEL = re.compile(r"[a-z0-9][a-z0-9.\-]{0,40}/[A-Za-z0-9][A-Za-z0-9._:\-]{0,80}")
@@ -153,6 +213,8 @@ LIST_ITEMS = {
 def _same_type(default, value) -> bool:
     if isinstance(default, bool):
         return isinstance(value, bool)
+    if isinstance(default, float):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
     if isinstance(default, int):
         return isinstance(value, int) and not isinstance(value, bool)
     return isinstance(value, type(default))
@@ -212,7 +274,7 @@ def _clean(default, value, where: str, errors: list[str]):
 
 def _ranged(where: str, value, errors: list[str]):
     span = RANGES.get(where) or (SLA_RANGE if where.startswith("sla_days.") else None)
-    if span is None or isinstance(value, bool) or not isinstance(value, int):
+    if span is None or isinstance(value, bool) or not isinstance(value, (int, float)):
         return value
     lo, hi = span
     if not lo <= value <= hi:
@@ -238,6 +300,27 @@ def colleague(cfg: dict) -> bool:
     return source == "kol-mail" or (source == "auto" and not KOL_PY.is_file())
 
 
+def tuning(raw: dict | None = None, path: Path | None = None) -> dict:
+    """data\\tuning.json: the pacing she took from the weekly look back, as {"nudge.plan_size": 4}. Only TUNABLE keys,
+    only whole numbers within RANGES; a key config.json sets itself is hers and stays as she wrote it."""
+    try:
+        data = json.loads(Path(path or DATA / TUNING_FILE_NAME).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001  none yet, or unreadable: nothing tuned
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for dotted, value in data.items():
+        if dotted not in TUNABLE or isinstance(value, bool) or not isinstance(value, int):
+            continue
+        section, key = dotted.split(".")
+        if isinstance(raw, dict) and isinstance(raw.get(section), dict) and key in raw[section]:
+            continue
+        lo, hi = RANGES[dotted]
+        out[dotted] = min(max(value, lo), hi)
+    return out
+
+
 def load(path: Path | None = None) -> dict:
     """The defaults with config.json's changes on top; the file locations are added from PATHS, never from the file.
     cfg["config_errors"] lists what in config.json was left out."""
@@ -251,7 +334,17 @@ def load(path: Path | None = None) -> dict:
         raw, errors = {}, [f"config.json 读不了，全部用默认值：{type(e).__name__}"]
     if not isinstance(raw, dict):
         raw, errors = {}, ["config.json 顶层必须是一个对象，全部用默认值"]
+    tuned = tuning(raw)
     cfg = _clean(DEFAULTS, raw, "", errors)
+    for dotted, value in tuned.items():  # what she took from the weekly look back, where config.json says nothing
+        section, key = dotted.split(".")
+        cfg[section][key] = value
+    cfg["tuned"] = tuned
+    if not (isinstance(cfg["telegram"]["hours"], list) and len(cfg["telegram"]["hours"]) == 2
+            and all(isinstance(h, str) and CLOCK.fullmatch(h) for h in cfg["telegram"]["hours"])
+            and cfg["telegram"]["hours"][0] < cfg["telegram"]["hours"][1]):
+        errors.append("telegram.hours 要写成 [\"10:00\", \"19:00\"] 这样，用默认的")
+        cfg["telegram"]["hours"] = list(DEFAULTS["telegram"]["hours"])
     cfg["llm"]["from"] = "config" if cfg["llm"]["backend"] else ""
     if not cfg["llm"]["backend"] and path == HOME / "config.json":
         cfg["llm"]["backend"] = chosen_backend()

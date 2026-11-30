@@ -123,8 +123,9 @@ def questions(book: lg.Ledger, now: dt.datetime) -> list[dict]:
     return out
 
 
-def pick(cfg: dict, book: lg.Ledger, now: dt.datetime) -> dict | None:
-    """The next reminder, or None when it is not time for one. Picking counts as reminding."""
+def pick(cfg: dict, book: lg.Ledger, now: dt.datetime, channel: str = "pet") -> dict | None:
+    """The next reminder, or None when it is not time for one. Picking counts as reminding, and is written down
+    (table shown) with where it went."""
     nc = cfg["nudge"]
     state = today_state(book, now)
     if focus_until(book, now) or state["count"] >= nc["max_per_day"]:
@@ -153,7 +154,9 @@ def pick(cfg: dict, book: lg.Ledger, now: dt.datetime) -> dict | None:
     if what:
         state[what] += 1
     book.set_kv("nag_day", state)
-    return bubble(cfg, item, now)
+    out = bubble(cfg, item, now)
+    book.add_shown(item["id"], now, channel, "ask" if item["confidence"] != "sure" else "nudge", out["seq"])
+    return out
 
 
 def bubble(cfg: dict, item: dict, now: dt.datetime) -> dict:
@@ -161,7 +164,10 @@ def bubble(cfg: dict, item: dict, now: dt.datetime) -> dict:
     late = overdue_days(item, now)
     prepared = item["prep_state"] == "ready"
     sticky = late >= 1 or item["nags"] >= cfg["nudge"]["sticky_after_nags"]
-    if item["confidence"] != "sure" and item["owner"] == "them":  # did they hand it over? nobody can tell: ask
+    if item["kind"] == "tune":  # a change the weekly look back proposes: hers to take or leave
+        title, sticky = "管家想改一处规矩", False
+        buttons = [{"id": "done", "label": "采纳"}, {"id": "drop", "label": "不要"}, {"id": "snooze", "label": "稍后"}]
+    elif item["confidence"] != "sure" and item["owner"] == "them":  # did they hand it over? nobody can tell: ask
         title, sticky = f"对方给了吗 · {who}", False
         buttons = [{"id": "done", "label": "给了"}, {"id": "confirm", "label": "还没给"}, {"id": "drop", "label": "不用了"}]
     elif item["confidence"] != "sure":  # nobody can tell from the records whether this was done: ask
@@ -203,10 +209,13 @@ def notify(book: lg.Ledger, title: str, line1: str, line2: str = "", link: str =
     return notice
 
 
-def take_notices(book: lg.Ledger, limit: int = 1) -> list[dict]:
+def take_notices(book: lg.Ledger, limit: int = 1, now: dt.datetime | None = None, channel: str = "pet") -> list[dict]:
     waiting = book.kv("notices") or []
     if waiting:
         book.set_kv("notices", waiting[limit:])
+        if now is not None:
+            for n in waiting[:limit]:
+                book.add_shown(0, now, channel, "notice", str(n.get("seq") or ""))
     return waiting[:limit]
 
 

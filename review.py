@@ -17,7 +17,7 @@ import ledger as lg
 import sources
 
 WEEKDAYS = "一二三四五六日"
-NOT_THE_MODELS = ("attr", "manual", "fields", "routine", "inner")  # kinds only facts, she or a routine ever make
+NOT_THE_MODELS = ("attr", "manual", "fields", "routine", "inner", "tune")  # kinds only facts, she or a routine ever make
 OWN_SOURCES = ("manual", "session", "routine", "popo")  # what no review rewrites, reopens or closes on a whim
 REVIEW_SCHEMA = {
     "type": "object",
@@ -36,9 +36,13 @@ REVIEW_SCHEMA = {
             },
             "required": ["key", "kind", "title", "owner", "state", "due", "evidence", "confidence"]}},
         "summary": {"type": "string"},
+        # a day to look at this KOL again whatever happens meanwhile ("" for none), and why
+        "follow_up": {"type": "object", "properties": {"at": {"type": "string"}, "why": {"type": "string"}},
+                      "required": ["at", "why"]},
     },
-    "required": ["items", "summary"],
+    "required": ["items", "summary"],  # follow_up may be left out: no follow-up
 }
+FOLLOW_MAX_WORKDAYS = 14
 PREP_SCHEMA = {
     "type": "object",
     "properties": {"draft": {"type": "string"}, "material": {"type": "string"},
@@ -56,6 +60,8 @@ REVIEW_TASK = """
 
 下面是一位达人的全部材料。按上面的规矩，列出这位达人身上的事项，每条给出最新判断。只输出规定格式的 JSON。
 summary 用一句中文写当前的履约局面，不超过 40 个字。
+follow_up 是你给自己定的跟进：到那天不管有没有新消息都再看这位达人一次（比如对方说周五前发链接，就定在下周一）。
+at 写 YYYY-MM-DD，只能是明天到 14 个工作日之内；不需要就 at 和 why 都写空字符串。why 用一句中文写到时要看什么。
 """
 
 PREP_TASK = """
@@ -283,6 +289,9 @@ def kol_material(cfg: dict, book: lg.Ledger, row: dict, logs: list[dict], closed
     out += [f"{q(i['key'].split(':', 1)[-1], 60)} | {i['kind']} | {'主人欠' if i['owner'] == 'me' else '对方欠'} | "
             f"截止 {i['due'] or '无'} | 标题 {q(i['title'], 200)} | 当初的依据 {q(i['detail'], 160)}" for i in open_items] \
         or ["（没有）"]
+    follows = book.follows(kid)
+    if follows:
+        out += ["", "【你上次给自己定的跟进】"] + [f"{f['at'][:10]} {q(f['why'], 200)}" for f in follows]
     since = lg.stamp(now - dt.timedelta(days=30))
     closed = book.closed_since(since, kol_id=kid)
     if closed:
@@ -409,6 +418,39 @@ def merge(cfg: dict, book: lg.Ledger, row: dict, answer: dict, now: dt.datetime,
                         source="review", confidence="sure" if sure else "maybe")
             stats["created"] += 1
     return stats
+
+
+def set_follow_up(book: lg.Ledger, kol_id: str, answer: dict, now: dt.datetime) -> dict | None:
+    """The day the model wants to look at this KOL again, when it is tomorrow or later and within
+    FOLLOW_MAX_WORKDAYS working days; anything else is ignored. "" leaves the follow-up there is, if any."""
+    want = answer.get("follow_up") if isinstance(answer.get("follow_up"), dict) else {}
+    day = lg.parse_due(str(want.get("at") or ""))[:10]
+    if not day or not kol_id:
+        return None
+    try:
+        when = dt.date.fromisoformat(day)
+    except ValueError:
+        return None
+    if not now.date() < when <= lg.add_workdays(now.date(), FOLLOW_MAX_WORKDAYS):
+        return None
+    have = book.follows(kol_id)
+    why = clean.line(clean.no_links(want.get("why")), 120) or "再看一次"
+    if have and have[0]["at"][:10] == day:
+        return have[0]
+    return book.set_follow(now, kol_id, f"{day} 10:00", why)
+
+
+def verdicts_of(kid: str, answer: dict) -> list[dict]:
+    """The model's verdicts as the ledger would file them (key as merge makes it), for the question bank."""
+    out = []
+    for it in answer.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        kind = it.get("kind") if it.get("kind") in lg.KINDS else "other"
+        title = clean.line(clean.no_links(it.get("title")), clean.LIMITS["title"])
+        out.append({"key": f"{kid}:{slug(it.get('key'), kind, title)}", "state": str(it.get("state") or ""),
+                    "kind": kind, "title": title})
+    return out
 
 
 def sync_facts(cfg: dict, book: lg.Ledger, done_rows: list[dict], attr_ids: set[str] | None, now: dt.datetime,

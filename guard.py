@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -35,16 +36,37 @@ CM_CONFIG = ("CODEMAKER_CONFIG", "OPENCODE_CONFIG")  # the agent file it writes 
 OWN_ENV = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY", "GIT_TERMINAL_PROMPT", "GCM_INTERACTIVE", *CM_OFF, *CM_CONFIG}
 
 
+def _windows_env() -> dict:
+    windows, local = conf.SYSTEM32.parent, conf.USER / "AppData" / "Local"
+    return {"USERPROFILE": str(conf.USER), "APPDATA": str(conf.USER / "AppData" / "Roaming"), "LOCALAPPDATA": str(local),
+            "TEMP": str(local / "Temp"), "TMP": str(local / "Temp"), "SystemRoot": str(windows),
+            "SystemDrive": windows.drive or "C:", "ProgramData": r"C:\ProgramData",
+            "ComSpec": str(conf.SYSTEM32 / "cmd.exe"), "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+            "PATH": ";".join([str(conf.SYSTEM32), str(conf.NODE.parent)]), "PYTHONIOENCODING": "utf-8"}
+
+
+# macOS gives each user a temp folder of its own under /var/folders; anything else in TMPDIR is not taken
+MAC_TMP = re.compile(r"/(private/)?var/folders/[A-Za-z0-9_+-]{1,8}/[A-Za-z0-9_+-]{1,64}/T/?")
+
+
+def _mac_env() -> dict:
+    """A Mac: home (where Claude Code and CodeMaker keep their logins; the Keychain goes by the user), the system
+    folders and node's folder on PATH (CodeMaker may be a node script), the user's own temp folder."""
+    tmp = os.environ.get("TMPDIR", "")
+    path = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    node = conf.NODE.parent.as_posix()
+    if node not in path:
+        path.append(node)
+    return {"HOME": conf.USER.as_posix(), "USER": conf.USER.name, "LOGNAME": conf.USER.name, "SHELL": "/bin/zsh",
+            "PATH": ":".join(path), "TMPDIR": tmp if MAC_TMP.fullmatch(tmp) else "/tmp", "LANG": "en_US.UTF-8",
+            "PYTHONIOENCODING": "utf-8"}
+
+
 def child_env(extra: dict | None = None) -> dict:
     """Only what a program needs to start and find its own login, every value from conf.py (where the user's folder
     is, where Windows is), none taken over from the environment the butler was started in: nothing that could point
     a program elsewhere (ANTHROPIC_*, CLAUDE_CODE_*, NODE_OPTIONS, PYTHON*, proxies, another ComSpec)."""
-    windows, local = conf.SYSTEM32.parent, conf.USER / "AppData" / "Local"
-    env = {"USERPROFILE": str(conf.USER), "APPDATA": str(conf.USER / "AppData" / "Roaming"), "LOCALAPPDATA": str(local),
-           "TEMP": str(local / "Temp"), "TMP": str(local / "Temp"), "SystemRoot": str(windows),
-           "SystemDrive": windows.drive or "C:", "ProgramData": r"C:\ProgramData", "ComSpec": str(conf.SYSTEM32 / "cmd.exe"),
-           "PATHEXT": ".COM;.EXE;.BAT;.CMD", "PATH": os.pathsep.join([str(conf.SYSTEM32), str(conf.NODE.parent)]),
-           "PYTHONIOENCODING": "utf-8"}
+    env = _windows_env() if conf.WINDOWS else _mac_env()
     for k, v in (extra or {}).items():
         if k not in OWN_ENV:
             raise Denied(f"不许给子进程设 {k}")
@@ -199,12 +221,85 @@ def kill_tree(proc: subprocess.Popen):
     if os.name == "nt":
         subprocess.run([str(conf.TASKKILL), "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=30,
                        env=child_env())
-    else:
-        proc.kill()
+    else:  # started in a session of its own (start_new_session): the whole group goes, children included
+        try:
+            os.killpg(proc.pid, getattr(signal, "SIGKILL", 9))
+        except (ProcessLookupError, PermissionError, OSError):
+            proc.kill()
     try:
         proc.communicate(timeout=15)
     except subprocess.TimeoutExpired:
         pass
+
+
+# ---------------------------------------------------------------- the two settings files the weekly look back may change
+
+# the sections of 规矩.md that hold the butler's own bounds: no adopted proposal may change a word of them
+RULES_LOCKED = ("背景", "边界", "备料时的边界")
+RULES_HISTORY = "规矩历史"
+RULES_MAX = 40_000
+
+
+def _rules_sections(text: str) -> dict[str, str]:
+    out, name, body = {}, "", []
+    for line in text.splitlines(keepends=True):
+        m = re.match(r"## (.+?)\s*$", line)
+        if m:
+            if name:
+                out[name] = "".join(body)
+            name, body = m[1], []
+        elif name:
+            body.append(line)
+    if name:
+        out[name] = "".join(body)
+    return out
+
+
+def write_rules(text: str, locked_too: bool = False) -> Path:
+    """规矩.md replaced by text, the old one first kept whole in data\规矩历史. Only 规矩.md, only from an adopted
+    proposal (or her own restore, locked_too=True): a change that touches the locked sections, drops a section or
+    renames one is refused. Returns the copy of the old version."""
+    target = (conf.HOME / "规矩.md").resolve()
+    if Path(conf.PATHS["rules"]).resolve() != target:
+        raise Denied("规矩.md 的位置不对")
+    if not isinstance(text, str) or not text.strip() or len(text) > RULES_MAX:
+        raise Denied("新的规矩是空的或者太长")
+    old = target.read_text(encoding="utf-8")
+    if not locked_too:
+        before, after = _rules_sections(old), _rules_sections(text)
+        if list(before) != list(after):
+            raise Denied("新的规矩加了、删了或改了名字的节")
+        if any(before[name] != after[name] for name in RULES_LOCKED if name in before):
+            raise Denied("背景、边界、备料时的边界这三节不许改")
+        if old.split("## ", 1)[0] != text.split("## ", 1)[0]:
+            raise Denied("规矩.md 开头不许改")
+    folder = must_be_under(conf.DATA / RULES_HISTORY)
+    folder.mkdir(parents=True, exist_ok=True)
+    saved = must_be_under(folder / f"规矩-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}.md")
+    saved.write_text(old, encoding="utf-8")
+    target.write_text(text, encoding="utf-8")
+    return saved
+
+
+def rules_versions() -> list[Path]:
+    folder = conf.DATA / RULES_HISTORY
+    return sorted(folder.glob("规矩-*.md")) if folder.is_dir() else []
+
+
+def write_tuning(values: dict) -> Path:
+    """data\\tuning.json: only the pacing keys conf.TUNABLE names, whole numbers within their ranges."""
+    clean_values = {}
+    for k, v in values.items():
+        if k not in conf.TUNABLE or isinstance(v, bool) or not isinstance(v, int):
+            raise Denied(f"tuning.json 不许写 {str(k)[:40]}")
+        lo, hi = conf.RANGES[k]
+        if not lo <= v <= hi:
+            raise Denied(f"{k} 只能在 {lo} 到 {hi} 之间")
+        clean_values[k] = v
+    path = must_be_under(conf.DATA / conf.TUNING_FILE_NAME)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(clean_values, ensure_ascii=False, indent=1), encoding="utf-8")
+    return path
 
 
 # ---------------------------------------------------------------- where it may write

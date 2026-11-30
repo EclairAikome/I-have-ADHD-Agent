@@ -15,11 +15,15 @@ import uuid
 from pathlib import Path
 
 KINDS = ("aff", "attr", "share", "contract", "brief", "payee", "review", "live", "pay", "receipt", "trail",
-         "chase", "promise", "reply", "manual", "fields", "routine", "inner", "other")
+         "chase", "promise", "reply", "manual", "fields", "routine", "inner", "tune", "other")
 KIND_NAMES = {"aff": "联盟链接和 UID", "attr": "归因表登记", "share": "后台分成", "contract": "合同", "brief": "brief",
               "payee": "PayoutHub 收款", "review": "审片", "live": "核对上线", "pay": "付款", "receipt": "确认收款",
               "trail": "打款留痕", "chase": "跟进对方", "promise": "答应过的事", "reply": "待回复", "manual": "随手记",
-              "fields": "建联表三项", "routine": "例行事", "inner": "内部交代", "other": "其他"}
+              "fields": "建联表三项", "routine": "例行事", "inner": "内部交代", "tune": "管家改进提议",
+              "other": "其他"}
+CHANNELS = ("pet", "telegram")
+# why a reminder was wrong, as she says it ("提醒错了")
+WRONG_REASONS = ("已经做了", "不该我做", "时机不对", "太烦", "料不能用")
 STAMP = "%Y-%m-%d %H:%M"
 
 SCHEMA = """
@@ -69,6 +73,108 @@ CREATE TABLE IF NOT EXISTS note (
     text TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- every reminder, question and notice put in front of her, and where
+CREATE TABLE IF NOT EXISTS shown (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id INTEGER NOT NULL DEFAULT 0,
+    at TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    seq TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS shown_item ON shown (item_id, at);
+CREATE INDEX IF NOT EXISTS shown_at ON shown (at);
+-- what she pressed, tied to the reminder it answered (shown_id 0: pressed with nothing shown that day)
+CREATE TABLE IF NOT EXISTS reaction (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shown_id INTEGER NOT NULL DEFAULT 0,
+    item_id INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    action TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    who TEXT NOT NULL DEFAULT 'owner',
+    channel TEXT NOT NULL DEFAULT '',
+    minutes INTEGER NOT NULL DEFAULT -1
+);
+CREATE INDEX IF NOT EXISTS reaction_at ON reaction (at);
+-- what is waiting for the next round of work: a follow-up come due, a check, a fresh preparation
+CREATE TABLE IF NOT EXISTS inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    kol_id TEXT NOT NULL DEFAULT '',
+    item_id INTEGER NOT NULL DEFAULT 0,
+    payload TEXT NOT NULL DEFAULT '{}',
+    created TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    tries INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    done TEXT NOT NULL DEFAULT '',
+    dedupe TEXT NOT NULL UNIQUE
+);
+CREATE INDEX IF NOT EXISTS inbox_status ON inbox (status, id);
+-- follow-ups a review set itself: on that day the KOL is looked at again, whatever else has changed
+CREATE TABLE IF NOT EXISTS timer (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL DEFAULT 'follow',
+    kol_id TEXT NOT NULL DEFAULT '',
+    item_id INTEGER NOT NULL DEFAULT 0,
+    why TEXT NOT NULL DEFAULT '',
+    at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'waiting',
+    created TEXT NOT NULL,
+    fired TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS timer_due ON timer (status, at);
+-- what is to be sent to her Telegram: sent by the next tick, tried again a few times
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    item_id INTEGER NOT NULL DEFAULT 0,
+    text TEXT NOT NULL,
+    buttons TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'pending',
+    tries INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    sent TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS outbox_status ON outbox (status, id);
+"""
+EVAL_SCHEMA = """
+-- each review as the model saw it: the raw material of the question bank (kept 30 days)
+CREATE TABLE IF NOT EXISTS review_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    kol_id TEXT NOT NULL,
+    rules_sig TEXT NOT NULL,
+    material TEXT NOT NULL,
+    verdicts TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS review_log_kol ON review_log (kol_id, at);
+-- one question: this material, and what the right verdict on this item was (as her own action showed)
+CREATE TABLE IF NOT EXISTS eval_case (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created TEXT NOT NULL,
+    kol_id TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    expect TEXT NOT NULL,
+    listed INTEGER NOT NULL DEFAULT 0,
+    origin TEXT NOT NULL UNIQUE,
+    material TEXT NOT NULL,
+    rules_sig TEXT NOT NULL DEFAULT '',
+    last_ok INTEGER NOT NULL DEFAULT -1,
+    last_got TEXT NOT NULL DEFAULT '',
+    last_run TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS eval_run (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    week TEXT NOT NULL,
+    what TEXT NOT NULL,
+    rules_sig TEXT NOT NULL,
+    stats TEXT NOT NULL
+);
 """
 
 
@@ -131,6 +237,9 @@ class Ledger:
                              ("prep_zh", "TEXT NOT NULL DEFAULT ''"), ("prep_sig", "TEXT NOT NULL DEFAULT ''")):
             if column not in have:  # a ledger made before the column existed
                 self.db.execute(f"ALTER TABLE item ADD COLUMN {column} {kind}")
+        reacted = {r["name"] for r in self.db.execute("PRAGMA table_info(reaction)")}
+        if "by" in reacted and "who" not in reacted:  # a ledger made while the column was still called "by"
+            self.db.execute('ALTER TABLE reaction RENAME COLUMN "by" TO who')
         self.db.commit()
 
     def close(self):
@@ -206,11 +315,19 @@ class Ledger:
             "SELECT e.*, i.title, i.kol, i.kind, i.owner, i.due FROM event e JOIN item i ON i.id=e.item_id "
             "WHERE e.at>=? AND e.at<? ORDER BY e.at", (since, until))]
 
+    def first_event_at(self) -> str:
+        row = self.db.execute("SELECT MIN(at) AS at FROM event").fetchone()
+        return str(row["at"] or "") if row else ""
+
     # ---------------------------------------------------------------- writing
 
     def _event(self, item_id: int, now: dt.datetime, what: str, note: str = ""):
         self.db.execute("INSERT INTO event (item_id, at, what, note) VALUES (?,?,?,?)",
                         (item_id, stamp(now), what, note[:500]))
+
+    def log_event(self, item_id: int, now: dt.datetime, what: str, note: str = ""):
+        self._event(item_id, now, what, note)
+        self.db.commit()
 
     def create(self, now: dt.datetime, *, key: str = "", title: str, kind: str = "manual", kol_id: str = "",
                kol: str = "", detail: str = "", owner: str = "me", due: str = "", source: str = "manual",
@@ -312,3 +429,198 @@ class Ledger:
         self.db.execute("INSERT INTO kv (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (key, json.dumps(value, ensure_ascii=False)))
         self.db.commit()
+
+    # ---------------------------------------------------------------- what was put in front of her, and what she did
+
+    def add_shown(self, item_id: int, now: dt.datetime, channel: str, kind: str, seq: str = "") -> int:
+        cur = self.db.execute("INSERT INTO shown (item_id, at, channel, kind, seq) VALUES (?,?,?,?,?)",
+                              (int(item_id or 0), stamp(now), channel if channel in CHANNELS else "pet", kind, seq[:40]))
+        self.db.commit()
+        return cur.lastrowid
+
+    def relabel_shown(self, item_id: int, day: str, channel: str):
+        """A reminder meant for Telegram that could not go out and was shown on the pet instead."""
+        row = self.last_shown(item_id, day)
+        if row and channel in CHANNELS:
+            self.db.execute("UPDATE shown SET channel=? WHERE id=?", (channel, row["id"]))
+            self.db.commit()
+
+    def last_shown(self, item_id: int, day: str) -> dict | None:
+        return self._dict(self.db.execute("SELECT * FROM shown WHERE item_id=? AND at>=? ORDER BY id DESC LIMIT 1",
+                                          (item_id, day + " 00:00")).fetchone())
+
+    def react(self, item_id: int, now: dt.datetime, action: str, reason: str = "", by: str = "owner",
+              channel: str = "") -> dict:
+        """Her answer to an item, tied to the last time it was shown to her today (how long she took to answer)."""
+        shown = self.last_shown(item_id, now.strftime("%Y-%m-%d"))
+        minutes = -1
+        if shown:
+            moment = due_moment(shown["at"])
+            minutes = max(0, int((now - moment).total_seconds() // 60)) if moment else -1
+        cur = self.db.execute(
+            "INSERT INTO reaction (shown_id, item_id, at, action, reason, who, channel, minutes) VALUES (?,?,?,?,?,?,?,?)",
+            (shown["id"] if shown else 0, item_id, stamp(now), action[:20], reason[:40], by[:10],
+             channel or (shown["channel"] if shown else ""), minutes))
+        self.db.commit()
+        return dict(self.db.execute("SELECT * FROM reaction WHERE id=?", (cur.lastrowid,)).fetchone())
+
+    def shown_since(self, since: str, until: str = "9999") -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM shown WHERE at>=? AND at<? ORDER BY id", (since, until))]
+
+    def reactions_since(self, since: str, until: str = "9999") -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            "SELECT r.*, i.key, i.kol_id, i.kind, i.source, i.title FROM reaction r LEFT JOIN item i ON i.id=r.item_id "
+            "WHERE r.at>=? AND r.at<? ORDER BY r.id", (since, until))]
+
+    # ---------------------------------------------------------------- the inbox: what the next round of work takes first
+
+    def inbox_put(self, now: dt.datetime, kind: str, dedupe: str, kol_id: str = "", item_id: int = 0,
+                  payload: dict | None = None) -> bool:
+        """False when the same event (dedupe) is already there, waiting or done."""
+        cur = self.db.execute(
+            "INSERT OR IGNORE INTO inbox (kind, kol_id, item_id, payload, created, dedupe) VALUES (?,?,?,?,?,?)",
+            (kind, kol_id, int(item_id or 0), json.dumps(payload or {}, ensure_ascii=False), stamp(now), dedupe[:200]))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def inbox_pending(self, limit: int = 50) -> list[dict]:
+        rows = self.db.execute("SELECT * FROM inbox WHERE status='pending' ORDER BY id LIMIT ?", (limit,))
+        return [{**dict(r), "payload": json.loads(r["payload"] or "{}")} for r in rows]
+
+    def inbox_finish(self, event_id: int, now: dt.datetime, ok: bool, error: str = "", max_tries: int = 3):
+        """Done, or tried once more; after max_tries failures it is given up (status failed)."""
+        if ok:
+            self.db.execute("UPDATE inbox SET status='done', done=?, error='' WHERE id=?", (stamp(now), event_id))
+        else:
+            self.db.execute("UPDATE inbox SET tries=tries+1, error=?, status=CASE WHEN tries+1>=? THEN 'failed' "
+                            "ELSE 'pending' END, done=CASE WHEN tries+1>=? THEN ? ELSE '' END WHERE id=?",
+                            (error[:200], max_tries, max_tries, stamp(now), event_id))
+        self.db.commit()
+
+    # ---------------------------------------------------------------- follow-ups a review set itself
+
+    def set_follow(self, now: dt.datetime, kol_id: str, at: str, why: str) -> dict:
+        """One waiting follow-up per KOL: a newer one takes the old one's place."""
+        self.db.execute("UPDATE timer SET status='replaced' WHERE kind='follow' AND kol_id=? AND status='waiting'",
+                        (kol_id,))
+        cur = self.db.execute("INSERT INTO timer (kind, kol_id, why, at, created) VALUES ('follow',?,?,?,?)",
+                              (kol_id, why[:200], at, stamp(now)))
+        self.db.commit()
+        return dict(self.db.execute("SELECT * FROM timer WHERE id=?", (cur.lastrowid,)).fetchone())
+
+    def follows(self, kol_id: str | None = None) -> list[dict]:
+        sql, args = "SELECT * FROM timer WHERE status='waiting'", []
+        if kol_id is not None:
+            sql += " AND kol_id=?"
+            args.append(kol_id)
+        return [dict(r) for r in self.db.execute(sql + " ORDER BY at", args)]
+
+    def timers_due(self, now: dt.datetime) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM timer WHERE status='waiting' AND at<=? ORDER BY at",
+                                                 (stamp(now),))]
+
+    def timer_fired(self, timer_id: int, now: dt.datetime):
+        self.db.execute("UPDATE timer SET status='fired', fired=? WHERE id=?", (stamp(now), timer_id))
+        self.db.commit()
+
+    # ---------------------------------------------------------------- the outbox: what goes to her Telegram
+
+    def outbox_put(self, now: dt.datetime, kind: str, text: str, buttons: list | None = None, item_id: int = 0) -> int:
+        cur = self.db.execute("INSERT INTO outbox (at, kind, item_id, text, buttons) VALUES (?,?,?,?,?)",
+                              (stamp(now), kind, int(item_id or 0), text[:12000],
+                               json.dumps(buttons or [], ensure_ascii=False)))
+        self.db.commit()
+        return cur.lastrowid
+
+    def outbox_pending(self, limit: int = 5) -> list[dict]:
+        rows = self.db.execute("SELECT * FROM outbox WHERE status='pending' ORDER BY id LIMIT ?", (limit,))
+        return [{**dict(r), "buttons": json.loads(r["buttons"] or "[]")} for r in rows]
+
+    def outbox_finish(self, row_id: int, now: dt.datetime, ok: bool, error: str = "", max_tries: int = 5):
+        if ok:
+            self.db.execute("UPDATE outbox SET status='sent', sent=?, error='' WHERE id=?", (stamp(now), row_id))
+        else:
+            self.db.execute("UPDATE outbox SET tries=tries+1, error=?, status=CASE WHEN tries+1>=? THEN 'failed' "
+                            "ELSE 'pending' END WHERE id=?", (error[:200], max_tries, row_id))
+        self.db.commit()
+
+    def outbox_set_text(self, row_id: int, text: str):
+        self.db.execute("UPDATE outbox SET text=? WHERE id=?", (text[:12000], row_id))
+        self.db.commit()
+
+    def outbox_drop_stale_kind(self, kind: str, before: str) -> int:
+        """What waited too long to be worth sending (a reminder from hours ago) is given up."""
+        cur = self.db.execute("UPDATE outbox SET status='stale' WHERE status='pending' AND kind=? AND at<?",
+                              (kind, before))
+        self.db.commit()
+        return cur.rowcount
+
+
+class EvalStore:
+    """The question bank, kept apart from the ledger (it holds whole materials, private messages included, and the
+    ledger is copied every day). data\\evals.sqlite3."""
+
+    def __init__(self, path: Path | str):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.path, timeout=30)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA busy_timeout=30000")
+        self.db.executescript(EVAL_SCHEMA)
+        self.db.commit()
+
+    def close(self):
+        self.db.close()
+
+    def log_review(self, now: dt.datetime, kol_id: str, rules_sig: str, material: str, verdicts: list[dict]) -> int:
+        cur = self.db.execute("INSERT INTO review_log (at, kol_id, rules_sig, material, verdicts) VALUES (?,?,?,?,?)",
+                              (stamp(now), kol_id, rules_sig, material, json.dumps(verdicts, ensure_ascii=False)))
+        self.db.commit()
+        return cur.lastrowid
+
+    def logs(self, kol_id: str, until: str) -> list[dict]:
+        """This KOL's reviews up to `until`, newest first."""
+        rows = self.db.execute("SELECT * FROM review_log WHERE kol_id=? AND at<=? ORDER BY id DESC", (kol_id, until))
+        return [{**dict(r), "verdicts": json.loads(r["verdicts"] or "[]")} for r in rows]
+
+    def prune(self, before: str) -> int:
+        cur = self.db.execute("DELETE FROM review_log WHERE at<?", (before,))
+        self.db.commit()
+        return cur.rowcount
+
+    def add_case(self, now: dt.datetime, *, kol_id: str, item_key: str, title: str, expect: str, listed: bool,
+                 origin: str, material: str, rules_sig: str) -> bool:
+        cur = self.db.execute(
+            "INSERT OR IGNORE INTO eval_case (created, kol_id, item_key, title, expect, listed, origin, material, rules_sig)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (stamp(now), kol_id, item_key, title[:200], expect, int(bool(listed)), origin, material, rules_sig))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def cases(self, ids: list[int] | None = None) -> list[dict]:
+        if ids is None:
+            return [dict(r) for r in self.db.execute("SELECT * FROM eval_case ORDER BY id")]
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        return [dict(r) for r in self.db.execute(f"SELECT * FROM eval_case WHERE id IN ({marks}) ORDER BY id",
+                                                  [int(i) for i in ids])]
+
+    def has_origin(self, origin: str) -> bool:
+        return self.db.execute("SELECT 1 FROM eval_case WHERE origin=?", (origin,)).fetchone() is not None
+
+    def set_result(self, case_id: int, now: dt.datetime, ok: bool, got: str):
+        self.db.execute("UPDATE eval_case SET last_ok=?, last_got=?, last_run=? WHERE id=?",
+                        (int(ok), got[:20], stamp(now), case_id))
+        self.db.commit()
+
+    def add_run(self, now: dt.datetime, week: str, what: str, rules_sig: str, stats: dict) -> int:
+        cur = self.db.execute("INSERT INTO eval_run (at, week, what, rules_sig, stats) VALUES (?,?,?,?,?)",
+                              (stamp(now), week, what, rules_sig, json.dumps(stats, ensure_ascii=False)))
+        self.db.commit()
+        return cur.lastrowid
+
+    def runs(self, what: str = "baseline", limit: int = 8) -> list[dict]:
+        rows = self.db.execute("SELECT * FROM eval_run WHERE what=? ORDER BY id DESC LIMIT ?", (what, limit))
+        return [{**dict(r), "stats": json.loads(r["stats"] or "{}")} for r in rows]

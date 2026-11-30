@@ -480,3 +480,23 @@ def test_a_weekly_routine_is_written_once_a_week_and_joins_today_s_few_on_its_da
     nxt = book.by_key("routine:weekly-report:2026-W49")
     assert nxt["id"] in [i["id"] for i in nudge.plan(cfg, book, friday_four)]  # its day: it joins at once
     review.merge(cfg, book, {**ROW, "ID": "routine"}, {"items": []}, NOW)
+
+
+def test_a_ledger_whose_reaction_column_is_still_called_by_opens_and_takes_reactions(tmp_path):
+    """2026-11-30: the column was renamed to "who" in the code, the real ledger kept "by", and every press failed."""
+    path = tmp_path / "old.sqlite3"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE reaction (id INTEGER PRIMARY KEY AUTOINCREMENT, shown_id INTEGER NOT NULL DEFAULT 0, "
+                "item_id INTEGER NOT NULL, at TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', "
+                "\"by\" TEXT NOT NULL DEFAULT 'owner', channel TEXT NOT NULL DEFAULT '', "
+                "minutes INTEGER NOT NULL DEFAULT -1)")
+    old.execute("INSERT INTO reaction (item_id, at, action, \"by\") VALUES (1, '2026-11-29 10:00', 'done', 'owner')")
+    old.commit()
+    old.close()
+    book = lg.Ledger(path)
+    assert "who" in {r["name"] for r in book.db.execute("PRAGMA table_info(reaction)")}
+    item = book.create(NOW, title="事", kind="pay", kol="Ana")
+    book.react(item["id"], NOW, "done", by="session")
+    assert [r["who"] for r in book.reactions_since("0000")] == ["owner", "session"]
+    book.close()
+    lg.Ledger(path).close()  # a second open finds nothing left to rename

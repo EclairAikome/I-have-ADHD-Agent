@@ -13,6 +13,11 @@
   butler.py stats --days 7        这段时间记了多少、清了多少、哪类事拖得久。
   butler.py notice --title … --line1 …   让桌宠说一句。
   butler.py setup [--arg codemaker|claude]   选用哪个 AI（第一次在终端里运行任何命令时也会问），先试调用一次再记下。
+  butler.py act --id 12 --action wrong --arg 太烦     提醒错了，原因是已经做了、不该我做、时机不对、太烦、料不能用之一。
+  butler.py telegram --arg pair|status|test|unpair   Telegram 提醒机器人：配对、看状态、发一条测试、解绑。
+  butler.py eval [--arg collect|run]   测评：收新题、或者马上跑一段本周的重跑。
+  butler.py dream [--arg dry]          做梦：马上回看上一周（dry 只看不记）。
+  butler.py rules --arg history|restore --text <时间>   规矩.md 的旧版本，和退回到某一版。
 """
 
 from __future__ import annotations
@@ -30,7 +35,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clean  # noqa: E402
 import conf  # noqa: E402
 import contacts  # noqa: E402
+import dream  # noqa: E402
+import evals  # noqa: E402
 import guard  # noqa: E402
+import inbox  # noqa: E402
 import ledger as lg  # noqa: E402
 import llm  # noqa: E402
 import nudge  # noqa: E402
@@ -38,6 +46,8 @@ import gsheet  # noqa: E402
 import popochat  # noqa: E402
 import review  # noqa: E402
 import sources  # noqa: E402
+import tg  # noqa: E402
+import tgbot  # noqa: E402
 import watch  # noqa: E402
 
 WHICH = {"morning": "开工", "evening": "收工"}
@@ -87,13 +97,59 @@ def daily_backup(cfg, book, now: dt.datetime) -> None:
 
 # ---------------------------------------------------------------- commands
 
+def tg_handlers(cfg, book, now) -> dict:
+    """What a press or a line on Telegram does: the same commands the pet and the page use."""
+    def act(item_id: int, action: str, arg: str) -> dict:
+        return cmd_act(cfg, book, now, argparse.Namespace(action=action, arg=arg, id=item_id, by="owner",
+                                                          channel="telegram", kol=""))
+
+    def add(text: str) -> dict:
+        return cmd_add(cfg, book, now, argparse.Namespace(payload={"text": text, "source": "manual"}))
+
+    def focus(minutes: int) -> dict:
+        return cmd_act(cfg, book, now, argparse.Namespace(action="focus" if minutes else "unfocus",
+                                                          arg=str(minutes), id=None, by="owner", channel="telegram",
+                                                          kol=""))
+    return {"act": act, "add": add, "focus": focus, "now": lambda: nudge.top(cfg, book, now),
+            "plan": lambda: nudge.plan(cfg, book, now)}
+
+
 def cmd_tick(cfg, book, now, args) -> dict:
+    """Every minute: the pet's count and reminder; with the Telegram bot on, what she pressed or wrote there, and the
+    reminder sent there instead while she is away from the computer. The follow-ups come due go to the inbox."""
+    out: dict = {"status": "ok"}
+    try:
+        out["inbox"] = inbox.schedule(cfg, book, now)
+    except Exception as e:  # noqa: BLE001  the pet still gets its reminder
+        out["inbox_error"] = f"{type(e).__name__}: {e}"[:200]
+    telegram = bool(cfg["telegram"]["enabled"])
+    if telegram:
+        out["telegram"] = tgbot.poll(cfg, book, now, tg_handlers(cfg, book, now))
     focus = nudge.focus_until(book, now)
-    show = args.nudge == 1 and not focus  # while she is focusing nothing at all comes up, summaries included
-    notices = nudge.take_notices(book) if show else []
-    return {"status": "ok", "badge": nudge.badge(cfg, book, now), "notices": notices,
-            "nudge": nudge.pick(cfg, book, now) if show and not notices else None,
-            "focus_until": lg.stamp(focus) if focus else ""}
+    seconds = tgbot.idle_seconds() if telegram else None
+    away = not focus and tgbot.away(cfg, book, now, seconds)
+    show = args.nudge == 1 and not focus and not away  # while she is focusing nothing comes up, summaries included
+    notices = nudge.take_notices(book, now=now) if show else []
+    bubble = nudge.pick(cfg, book, now) if show and not notices else None
+    sent = None
+    if away:  # she is not at the computer: the reminder goes to her phone, and the pet stays quiet this time
+        for n in nudge.take_notices(book, now=now, channel="telegram"):
+            if n.get("link") != "#todo=digest":  # the summary itself already went whole (save_digest)
+                tgbot.queue_notice(book, now, n)
+        sent = nudge.pick(cfg, book, now, channel="telegram")
+        if sent:
+            tgbot.queue_nudge(book, now, sent)
+    if telegram:
+        done = tgbot.dispatch(cfg, book, now)
+        out["telegram_sent"] = done["sent"]
+        if done["errors"]:
+            out["telegram_errors"] = done["errors"][-2:]
+        if away and done["failed_nudges"] and args.nudge == 1 and sent and sent["id"] in done["failed_nudges"]:
+            bubble = sent  # Telegram could not be reached: the pet shows it after all
+            book.relabel_shown(sent["id"], now.strftime("%Y-%m-%d"), "pet")
+    out.update({"badge": nudge.badge(cfg, book, now), "notices": notices, "nudge": bubble,
+                "focus_until": lg.stamp(focus) if focus else "", "away": away})
+    return out
 
 
 def cmd_list(cfg, book, now, args) -> dict:
@@ -244,7 +300,29 @@ def cmd_act(cfg, book, now, args) -> dict:
     if not item:
         return {"status": "error", "error": f"账上没有 {args.id} 这一条"}
     by = args.by if args.by in ("owner", "session") else "owner"
+    channel = args.channel if args.channel in lg.CHANNELS else ""
     out: dict = {"status": "ok"}
+    if action == "wrong":  # "提醒错了": why, for the weekly look back (and "已经做了" closes it as well)
+        if arg not in lg.WRONG_REASONS:
+            return {"status": "error", "error": "提醒错了要说原因：" + "、".join(lg.WRONG_REASONS)}
+        book.react(item["id"], now, "wrong", arg, by, channel)
+        book.log_event(item["id"], now, "wrong", arg)
+        if arg == "已经做了" and item["status"] == "open":
+            item = book.finish(item["id"], now, by, "提醒错了：已经做了")
+            if item["kol_id"]:
+                book.add_note(item["kol_id"], now, f"主人标了做完：{item['title']}")
+        out.update({"item": shown(item, now), "badge": nudge.badge(cfg, book, now)})
+        return out
+    if item["kind"] == "tune" and action in ("done", "drop"):  # a proposal of the weekly look back: taken or not
+        if by != "owner":  # only her own press changes the rules: never a session's, whatever it was told
+            return {"status": "error", "error": "改规矩的提议只能由主人自己点采纳或不要"}
+        try:
+            item = dream.decide(cfg, book, item, action == "done", now, by)
+        except dream.ProposalError as e:
+            return {"status": "error", "error": str(e)}
+        book.react(item["id"], now, action, "", by, channel)
+        out.update({"item": shown(item, now), "badge": nudge.badge(cfg, book, now)})
+        return out
     if action in ("done", "drop"):
         item = book.finish(item["id"], now, by, arg, status="done" if action == "done" else "dropped")
         if item["kol_id"]:
@@ -284,6 +362,7 @@ def cmd_act(cfg, book, now, args) -> dict:
         item = book.update(item["id"], now, due=arg, due_locked=1)  # hers: no review moves it again
     else:
         return {"status": "error", "error": f"不认识的动作 {action}"}
+    book.react(item["id"], now, action, arg[:40] if action in ("snooze", "due") else "", by, channel)
     out.update({"item": shown(item, now), "badge": nudge.badge(cfg, book, now)})
     return out
 
@@ -322,7 +401,7 @@ def cmd_stats(cfg, book, now, args) -> dict:
             "open_mine": len([i for i in open_items if i["owner"] == "me"])}
 
 
-def save_digest(book, digest: dict, now: dt.datetime):
+def save_digest(cfg, book, digest: dict, now: dt.datetime):
     book.set_kv(f"digest:{digest['which']}", digest)
     folder = guard.must_be_under(conf.HOME / conf.DIGEST_DIR_NAME)
     folder.mkdir(exist_ok=True)
@@ -330,11 +409,13 @@ def save_digest(book, digest: dict, now: dt.datetime):
     (folder / name).write_text(f"# {now:%Y-%m-%d} {WHICH[digest['which']]}小结\n\n**{digest['headline']}**\n\n"
                                f"{digest['body']}\n", encoding="utf-8")
     nudge.notify(book, f"{WHICH[digest['which']]}小结", digest["headline"], "点开看全部", link="#todo=digest")
+    if tgbot.ready(cfg, book):  # both summaries go to Telegram whole, at desk or not
+        tgbot.queue_digest(book, now, f"{now:%m-%d} {WHICH[digest['which']]}小结", digest["headline"], digest["body"])
 
 
 def cmd_digest(cfg, book, now, args) -> dict:
     digest = review.make_digest(cfg, book, args.which, now, args.complete, conf.DATA / "claude-cwd")
-    save_digest(book, digest, now)
+    save_digest(cfg, book, digest, now)
     return {"status": "ok", "digest": digest}
 
 
@@ -376,11 +457,13 @@ def run_reviews(cfg, book, cands: list[dict], data: dict, now, complete) -> tupl
             jobs.append((cand, row, text, ours))
         except Exception as e:  # noqa: BLE001  one KOL that cannot be read never stops the others
             errors.append(f"{kid}: {e}")
+    store = evals.open_store()
+    sig = evals.rules_sig(system)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(cfg["review"]["parallel"]))) as pool:
-        futures = {pool.submit(complete, cfg, "review", system, text, review.REVIEW_SCHEMA, workdir): (cand, row, ours)
-                   for cand, row, text, ours in jobs}
+        futures = {pool.submit(complete, cfg, "review", system, text, review.REVIEW_SCHEMA, workdir):
+                   (cand, row, ours, text) for cand, row, text, ours in jobs}
         for future in concurrent.futures.as_completed(futures):
-            cand, row, ours = futures[future]
+            cand, row, ours, text = futures[future]
             kid = str(row.get("ID"))
             if book.kv("work_lock"):  # a long round keeps saying it is still at it
                 book.set_kv("work_lock", lg.stamp(dt.datetime.now()))
@@ -390,9 +473,19 @@ def run_reviews(cfg, book, cands: list[dict], data: dict, now, complete) -> tupl
                 stats = review.merge(cfg, book, row, answer, now, ours)
                 book.set_kv(f"sig:{kid}", {"sig": cand["sig"], "at": lg.stamp(now),
                                            "summary": str(answer.get("summary") or "")[:80]})
+                follow = review.set_follow_up(book, kid, answer, now)
+                if follow:
+                    stats["follow_up"] = follow["at"][:10]
                 results.append({"id": kid, "kol": row.get("KOL"), **stats})
+                if store is not None:  # the question bank's raw material; a failure here never costs the review
+                    try:
+                        store.log_review(now, kid, sig, text, review.verdicts_of(kid, answer))
+                    except Exception as e:  # noqa: BLE001
+                        errors.append(f"{kid}: 复查留底没存上：{type(e).__name__}")
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{kid}: {e}")
+    if store is not None:
+        store.close()
     return results, errors
 
 
@@ -451,6 +544,131 @@ def run_preps(cfg, book, now, complete, out: dict, asked_only: bool, chats: dict
                 nudge.notify(book, f"没备成 · {who}", item["title"], "点开可以再试一次", link=f"#todo={item['id']}")
 
 
+def run_inbox(cfg, book, now, args, data: dict, rows: list[dict], colleague: bool, out: dict) -> dict:
+    """What the ticks put in the inbox, before the usual look round: a follow-up come due or something the other side
+    owed falling due makes its KOL be looked at now, whatever changed; a preparation gone old is asked for again."""
+    by_kol, refresh = inbox.take(book, int(cfg["review"]["per_run"]))
+    done = {"refresh": inbox.refresh_items(book, refresh, now), "reviewed": 0, "left": 0}
+    if colleague or args.no_llm:
+        if colleague:  # a colleague's computer files by contact cluster: the usual round looks at them
+            for events in by_kol.values():
+                for e in events:
+                    book.inbox_finish(e["id"], now, True)
+        else:
+            done["left"] = sum(len(v) for v in by_kol.values())
+        return done
+    known = {str(r.get("ID")): r for r in rows}
+    cands, waiting = [], {}
+    for kid, events in by_kol.items():
+        row = known.get(kid)
+        if row is None:  # no longer dealing or talking: nothing to look at
+            for e in events:
+                book.inbox_finish(e["id"], now, True, "不在总表的已谈成或洽谈中")
+            continue
+        sig = review.signature(row, data["chats"].get(kid), data["books"].get(kid, []), len(book.notes(kid)),
+                               (data.get("sent_at") or {}).get(kid, ""))
+        cands.append({"row": dict(row), "sig": sig})  # a copy: a review marks up the row it is given
+        waiting[kid] = events
+    if cands:
+        results, errors = run_reviews(cfg, book, cands, data, now, args.complete)
+        out["reviewed"] += results
+        out["errors"] += errors
+        looked = {str(r["id"]) for r in results}
+        for kid, events in waiting.items():
+            why = next((e for e in errors if e.startswith(f"{kid}:")), "复查没成")
+            for e in events:
+                book.inbox_finish(e["id"], now, kid in looked, "" if kid in looked else why)
+        done["reviewed"] = len(results)
+    return done
+
+
+def save_dream(cfg, book, res: dict, now: dt.datetime):
+    folder = guard.must_be_under(conf.HOME / conf.DIGEST_DIR_NAME)
+    folder.mkdir(exist_ok=True)
+    guard.must_be_under(folder / res["report_name"]).write_text(res["report"], encoding="utf-8")
+    if tgbot.ready(cfg, book):
+        tgbot.queue_digest(book, now, "周复盘", res["growth"]["headline"], res["report"])
+
+
+def run_learning(cfg, book, now, args, out: dict) -> tuple[dict, dict]:
+    """New questions from what she pressed; this week's share of the rerun; the weekly look back when it is due.
+    A failure here is told in work.errors and costs nothing else."""
+    store = evals.open_store()
+    if store is None:
+        out["errors"].append("测评题库打不开")
+        return {}, {}
+    workdir = conf.DATA / "claude-cwd"
+    ev, dr = {}, {}
+    try:
+        ev["added"] = evals.collect(book, store, now)
+        ev["pruned"] = evals.tidy(book, store, now)
+        if cfg["eval"]["enabled"]:
+            system = sources.read_text(cfg["rules"]) + review.REVIEW_TASK
+            ev.update(evals.weekly_step(cfg, book, store, now, args.complete, system, workdir))
+        if dream.due(cfg, book, now):
+            res = dream.run(cfg, book, store, now, args.complete, workdir)
+            save_dream(cfg, book, res, now)
+            dr = {"week": res["week"], "proposals": len(res["proposals"]), "zombies": res.get("zombies", 0),
+                  "notes": res["notes"]}
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"测评或周复盘：{type(e).__name__}: {e}"[:200])
+    finally:
+        store.close()
+    return ev, dr
+
+
+def cmd_eval(cfg, book, now, args) -> dict:
+    """collect: new questions now; run: one share of this week's rerun now, whatever the day; stats: the bank."""
+    store = evals.open_store()
+    if store is None:
+        return {"status": "error", "error": "测评题库打不开"}
+    try:
+        what = args.arg or "stats"
+        if what == "collect":
+            return {"status": "ok", "added": evals.collect(book, store, now)}
+        if what == "run":
+            system = sources.read_text(cfg["rules"]) + review.REVIEW_TASK
+            by_hand = {**cfg, "eval": {**cfg["eval"], "start_time": "00:00"}}
+            when = now if now.weekday() >= 4 else now + dt.timedelta(days=4 - now.weekday())  # as if Friday
+            return {"status": "ok", **evals.weekly_step(by_hand, book, store, when, args.complete, system,
+                                                        conf.DATA / "claude-cwd")}
+        cases = store.cases()
+        return {"status": "ok", "cases": len(cases),
+                "by_expect": {e: sum(1 for c in cases if c["expect"] == e) for e in ("na", "open")},
+                "wrong_last_time": sum(1 for c in cases if c["last_ok"] == 0),
+                "runs": store.runs("baseline", 4), "week": book.kv("eval_week") or {}}
+    finally:
+        store.close()
+
+
+def cmd_dream(cfg, book, now, args) -> dict:
+    """The weekly look back now. --arg dry: shown, nothing written down."""
+    store = evals.open_store()
+    if store is None:
+        return {"status": "error", "error": "测评题库打不开"}
+    try:
+        res = dream.run(cfg, book, store, now, args.complete, conf.DATA / "claude-cwd", dry=args.arg == "dry")
+        if args.arg != "dry":
+            save_dream(cfg, book, res, now)
+        return {"status": "ok", **{k: v for k, v in res.items() if k != "data"}}
+    finally:
+        store.close()
+
+
+def cmd_rules(cfg, book, now, args) -> dict:
+    """history: the kept versions of 规矩.md; restore --text NAME: put one of them back (the current one is kept too)."""
+    versions = guard.rules_versions()
+    if (args.arg or "history") == "history":
+        return {"status": "ok", "versions": [p.name for p in versions][-30:]}
+    if args.arg == "restore":
+        chosen = next((p for p in versions if p.name == args.text or p.stem == args.text), None)
+        if chosen is None:
+            return {"status": "error", "error": "没有这个版本，先用 rules --arg history 看有哪些"}
+        saved = guard.write_rules(chosen.read_text(encoding="utf-8"), locked_too=True)
+        return {"status": "ok", "restored": chosen.name, "kept_current_as": saved.name}
+    return {"status": "error", "error": "rules 只认 history、restore"}
+
+
 def cmd_work(cfg, book, now, args) -> dict:
     locked = lg.due_moment(book.kv("work_lock") or "")
     if locked and now - locked < dt.timedelta(minutes=LOCK_MINUTES):
@@ -486,24 +704,31 @@ def cmd_work(cfg, book, now, args) -> dict:
                     out["errors"] += problems
                 except Exception as e:  # noqa: BLE001  one source that fails never stops the round
                     out["errors"].append(f"{name}: {type(e).__name__}: {e}"[:200])
+        out["inbox"] = run_inbox(cfg, book, now, args, data, rows, colleague, out)
         if not args.no_llm:
             if colleague:
                 cands = review.cluster_candidates(cfg, book, data, now, args.limit)
-                out["reviewed"], errors = run_cluster_reviews(cfg, book, cands, data, now, args.complete)
+                reviewed, errors = run_cluster_reviews(cfg, book, cands, data, now, args.complete)
             else:
                 cands = review.candidates(cfg, book, data["done"], data["talk"], data["chats"], data["books"], now,
                                           args.limit, data.get("sent_at"))
-                out["reviewed"], errors = run_reviews(cfg, book, cands, data, now, args.complete)
+                reviewed, errors = run_reviews(cfg, book, cands, data, now, args.complete)
+            out["reviewed"] += reviewed  # after what the inbox asked for
             out["errors"] += errors
             run_preps(cfg, book, now, args.complete, out, asked_only=False, chats=data["chats"], data=data)
+            if working and not colleague:  # the question bank, this week's rerun, the weekly look back
+                out["eval"], out["dream"] = run_learning(cfg, book, now, args, out)
             if working:
                 day, clock = now.strftime("%Y-%m-%d"), now.strftime("%H:%M")
                 for which in ("morning", "evening"):
                     had = book.kv(f"digest:{which}") or {}
                     if clock >= cfg["digest"][which] and not str(had.get("at", "")).startswith(day) \
                             and (which == "evening" or clock < cfg["digest"]["evening"]):
-                        save_digest(book, review.make_digest(cfg, book, which, now, args.complete,
-                                                             conf.DATA / "claude-cwd"), now)
+                        digest = review.make_digest(cfg, book, which, now, args.complete, conf.DATA / "claude-cwd")
+                        part = dream.digest_part(book, now) if which == "morning" else ""
+                        if part:  # the weekly look back opens Monday's summary
+                            digest["body"] = part + "\n\n" + digest["body"]
+                        save_digest(cfg, book, digest, now)
                         out["digests"].append(which)
     except Exception as e:  # noqa: BLE001  whatever went wrong is on record where the page looks (work.errors)
         out["status"], out["error"] = "error", f"{type(e).__name__}: {e}"
@@ -594,9 +819,41 @@ def cmd_who(cfg, book, now, args) -> dict:
             "sheet": "kol-mail" if conf.colleague(cfg) else "kol-sheet"}
 
 
+def cmd_telegram(cfg, book, now, args) -> dict:
+    """pair: a one-time code for /start; status: whether it is set up; test: one message to her; unpair."""
+    what = (args.arg or "status").strip()
+    t = cfg["telegram"]
+    status = {"enabled": t["enabled"], "owner_id_set": isinstance(t["owner_id"], int) and t["owner_id"] > 0,
+              "token": tg.has_token(), "paired": bool(tgbot.paired(book)),
+              "paired_at": tgbot.state(book).get("paired_at", ""), "last_error": tgbot.state(book).get("last_error", {}),
+              "ignored": tgbot.state(book).get("ignored", 0), "idle_seconds": tgbot.idle_seconds(),
+              "in_hours": tgbot.in_hours(cfg, now)}
+    if what == "status":
+        return {"status": "ok", **status}
+    if what == "pair":
+        missing = [w for w, ok in (("config.json 里 telegram.enabled 要是 true", t["enabled"]),
+                                   ("config.json 里要写 telegram.owner_id（主人 Telegram 的数字 ID）",
+                                    status["owner_id_set"]),
+                                   (r"要先把机器人 token 存成 管家\data\telegram_token.txt", status["token"])) if not ok]
+        if missing:
+            return {"status": "error", "error": "；".join(missing)}
+        code = tgbot.start_pairing(book, now)
+        return {"status": "ok", "code": code, "minutes": tgbot.PAIR_MINUTES,
+                "say": f"在 Telegram 里私聊你的机器人，发 /start {code}（{tgbot.PAIR_MINUTES} 分钟内有效），一分钟内会回你"}
+    if what == "test":
+        if not tgbot.ready(cfg, book):
+            return {"status": "error", "error": "还没配对好", **status}
+        tgbot.reply(book, now, "管家测试消息：能看到这条就说明提醒发得过来。")
+        return {"status": "ok", **tgbot.dispatch(cfg, book, now)}
+    if what == "unpair":
+        tgbot.unpair(book)
+        return {"status": "ok", "paired": False}
+    return {"status": "error", "error": "telegram 只认 pair、status、test、unpair"}
+
+
 COMMANDS = {"tick": cmd_tick, "work": cmd_work, "list": cmd_list, "now": cmd_now, "add": cmd_add, "act": cmd_act,
             "notice": cmd_notice, "stats": cmd_stats, "digest": cmd_digest, "review": cmd_review, "setup": cmd_setup,
-            "who": cmd_who}
+            "who": cmd_who, "telegram": cmd_telegram, "eval": cmd_eval, "dream": cmd_dream, "rules": cmd_rules}
 
 
 def main(argv: list[str] | None = None, now: dt.datetime | None = None, complete=None) -> int:
@@ -610,6 +867,7 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None, complete
     ap.add_argument("--action", default="")
     ap.add_argument("--arg", default="")
     ap.add_argument("--by", default="owner")
+    ap.add_argument("--channel", default="")
     ap.add_argument("--kol", default="")
     ap.add_argument("--which", choices=sorted(WHICH), default="morning")
     ap.add_argument("--days", type=int, default=7)
@@ -627,7 +885,7 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None, complete
             return emit({"status": "error", "error": "标准输入不是 JSON"})
         if not isinstance(payload, dict):
             return emit({"status": "error", "error": "标准输入要是一个对象"})
-        for name in ("id", "action", "arg", "by", "kol", "title", "line1", "line2"):
+        for name in ("id", "action", "arg", "by", "channel", "kol", "title", "line1", "line2"):
             if name in payload and payload[name] is not None:
                 setattr(args, name, int(payload[name]) if name == "id" else str(payload[name]))
     if args.text and "text" not in payload:
