@@ -32,7 +32,7 @@ DIGEST_DIR_NAME = "日结"
 BACKUP_ROOT = ROOT / "备份" / "管家"
 
 # ---------------------------------------------------------------- the only programs it starts
-VERSION = "0.2.3"  # printed by `butler.py doctor`, list and setup: which copy is running is never a guess
+VERSION = "0.2.4"  # printed by `butler.py doctor`, list and setup: which copy is running is never a guess
 WINDOWS = sys.platform == "win32"
 TERMINAL = "PowerShell" if WINDOWS else "终端"   # what she types commands into, in the words she sees
 PY = "python" if WINDOWS else "python3"           # what she types to start Python there

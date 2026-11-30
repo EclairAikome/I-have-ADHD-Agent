@@ -528,24 +528,20 @@ def run_cluster_reviews(cfg, book, cands: list[dict], data: dict, now, complete)
 
 def run_preps(cfg, book, now, complete, out: dict, asked_only: bool, chats: dict | None = None,
               data: dict | None = None):
-    """Prepare what she asked for ("帮我做"), or what falls due soon. A failure she asked for is told to her."""
+    """Prepare what she asked for ("帮我做"), or what falls due soon. Nothing pops up about it either way (she found
+    those notices a nuisance, 2026-11-30): the reminder of that item says its material is ready, and the 待办 page
+    shows it, or why it could not be made."""
     for item in review.prep_candidates(cfg, book, now):
-        asked = item["prep_state"] == "wanted"
-        if asked_only and not asked:
+        if asked_only and item["prep_state"] != "wanted":
             continue
-        who = item["kol"] or lg.KIND_NAMES.get(item["kind"], "随手记")
         try:
             done = review.prep_one(cfg, book, item, now, complete, conf.DATA / "claude-cwd", chats,
                                    (data or True) if conf.colleague(cfg) else False)
             out["prepared"].append({"id": done["id"], "title": done["title"]})
-            if asked:
-                nudge.notify(book, f"料备好了 · {who}", done["title"], "点开看", link=f"#todo={done['id']}")
         except Exception as e:  # noqa: BLE001
             # what must not be kept is not kept: only the reason stays, for her to see
             book.set_prep(item["id"], now, "failed", f"没备成：{e}" if isinstance(e, review.PrepRejected) else None)
             out["errors"].append(f"备料 {item['id']}: {e}")
-            if asked:
-                nudge.notify(book, f"没备成 · {who}", item["title"], "点开可以再试一次", link=f"#todo={item['id']}")
 
 
 def run_inbox(cfg, book, now, args, data: dict, rows: list[dict], colleague: bool, out: dict) -> dict:

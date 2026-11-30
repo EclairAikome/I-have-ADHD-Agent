@@ -295,7 +295,7 @@ def _callback(cfg: dict, book: lg.Ledger, now: dt.datetime, cq: dict, handlers: 
                     answer = res.get("error", "没办成")[:180]
                 else:
                     answer = {"done": "记了做完", "drop": "记了不用做", "snooze": "过一阵再提", "confirm": "记了还没做",
-                              "help": "好，下一轮（十分钟内）开始备，备好了这里说"}[extra]
+                              "help": "好，下一轮（十分钟内）开始备，备好了点这条提醒的“看备料”"}[extra]
                     if item["kind"] == "tune":
                         answer = "采纳了，已经改好" if extra == "done" else "好，不改" if extra == "drop" else answer
                     try:  # the buttons go, so the same message cannot be pressed twice

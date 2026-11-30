@@ -547,3 +547,20 @@ def test_a_long_message_cut_off_halfway_sends_only_the_rest_next_time(monkeypatc
     b.close()
     texts = [s["text"] for s in fake.sent]
     assert len(texts) == 2 and texts[0].startswith("甲") and texts[1].startswith("乙")
+
+
+def test_material_made_again_on_its_day_comes_without_a_pop_up(monkeypatch, tmp_path):
+    """2026-11-30: a preparation the inbox asked for again popped "料备好了" up; nothing pops up for material now."""
+    b = lg.Ledger(tmp_path / "ledger.sqlite3")
+    item = b.create(NOW, key="K0003:brief", title="发 brief", kind="brief", kol_id="K0003", due="2026-11-30",
+                    source="review")
+    b.set_prep(item["id"], NOW - dt.timedelta(hours=8), "wanted")
+    b.close()
+    monkeypatch.setattr(butler, "read_sheet", lambda cfg: {"done": [], "talk": [], "books": {}, "attr": None,
+                                                         "closed_on": {}, "chats": {}})
+    monkeypatch.setattr(review, "prep_one", lambda cfg, book, it, now, *a, **k:
+                        book.set_prep(it["id"], now, "ready", "料", "draft"))
+    run(monkeypatch, tmp_path, ["work", "--work", "0"], complete=lambda *a, **k: {})
+    tick = run(monkeypatch, tmp_path, ["tick", "--nudge", "1"])
+    assert tick["notices"] == []
+    assert run(monkeypatch, tmp_path, ["list"])["items"][0]["prep_state"] == "ready"

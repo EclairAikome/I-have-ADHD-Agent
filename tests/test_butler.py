@@ -303,7 +303,7 @@ def test_a_deal_agreed_on_keeps_what_it_waits_for_even_while_the_stage_lags(cfg,
     assert book.by_key("K0001:review")["status"] == "open"
 
 
-def test_help_me_is_prepared_first_and_a_failure_is_told(monkeypatch, tmp_path):
+def test_help_me_is_prepared_first_and_a_failure_shows_on_the_page_without_a_pop_up(monkeypatch, tmp_path):
     def broken(*a, **k):
         raise RuntimeError("no model")
     added = run(monkeypatch, tmp_path, ["add", "--stdin"], {"title": "发 brief", "kind": "brief", "due": "2026-11-27"})
@@ -315,7 +315,7 @@ def test_help_me_is_prepared_first_and_a_failure_is_told(monkeypatch, tmp_path):
     listed = run(monkeypatch, tmp_path, ["list"])
     assert listed["items"][0]["prep_state"] == "failed"
     tick = run(monkeypatch, tmp_path, ["tick", "--nudge", "1"])
-    assert tick["notices"][0]["title"].startswith("没备成")
+    assert tick["notices"] == []  # 2026-11-30: no pop-up about material, ready or not; the page says it
     again = run(monkeypatch, tmp_path, ["act", "--id", str(added["item"]["id"]), "--action", "help"])
     assert again["item"]["prep_state"] == "wanted"  # a failed one can be asked for again
 
