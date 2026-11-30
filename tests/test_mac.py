@@ -111,3 +111,52 @@ def test_a_run_past_its_time_on_a_mac_ends_its_whole_group(monkeypatch):
     monkeypatch.setattr(guard.os, "killpg", gone, raising=False)
     guard.kill_tree(Proc())
     assert killed[-1] == "kill"
+
+
+def run_butler(monkeypatch, tmp_path, argv):
+    import io
+    import json
+
+    import butler
+    monkeypatch.setattr(conf, "DATA", tmp_path / "data")
+    monkeypatch.setattr(conf, "HOME", tmp_path)
+    out = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", type("O", (), {"buffer": out, "flush": lambda self: None})())
+    butler.main(argv)
+    return json.loads(out.getvalue().decode("utf-8"))
+
+
+def test_setup_on_a_mac_says_every_place_it_looked_and_its_version(mac, monkeypatch, tmp_path):
+    monkeypatch.setattr(conf, "CODEMAKER_PATHS", conf.program_places(mac, windows=False)["codemaker"])
+    out = run_butler(monkeypatch, tmp_path, ["setup", "--arg", "codemaker"])
+    assert out["status"] == "error" and out["version"] == conf.VERSION
+    assert str(mac / ".codemaker" / "bin" / "codemaker") in out["error"]
+    assert "USERPROFILE" not in out["error"] and ".exe" not in out["error"]
+    assert all(not l["there"] for l in out["looked"])
+
+
+def test_doctor_reports_without_opening_the_ledger(mac, monkeypatch, tmp_path):
+    places = conf.program_places(mac, windows=False)
+    monkeypatch.setattr(conf, "CODEMAKER_PATHS", places["codemaker"])
+    monkeypatch.setattr(conf, "CLAUDE_PATTERNS", places["claude"])
+    cm = touch(mac / ".codemaker" / "bin" / "codemaker")
+    out = run_butler(monkeypatch, tmp_path, ["doctor"])
+    assert out["version"] == conf.VERSION and out["ai"]["codemaker"]["found"] == str(cm)
+    assert any(l["path"] == str(cm) and l["runnable"] for l in out["ai"]["codemaker"]["looked"])
+    assert not (tmp_path / "data" / "ledger.sqlite3").exists()
+
+
+def test_what_she_is_told_to_type_fits_her_computer(monkeypatch):
+    import importlib
+
+    import butler
+    for windows, terminal, py in ((True, "PowerShell", "python"), (False, "终端", "python3")):
+        monkeypatch.setattr(sys, "platform", "win32" if windows else "darwin")
+        for mod in (conf, llm, butler):
+            importlib.reload(mod)
+        assert conf.TERMINAL == terminal and conf.PY == py
+        assert terminal in llm.NOT_CHOSEN and f"{py} butler.py setup" in llm.NOT_CHOSEN
+        assert all(terminal in hint for hint in butler.LOGIN_HINT.values())
+    monkeypatch.undo()
+    for mod in (conf, llm, butler):
+        importlib.reload(mod)

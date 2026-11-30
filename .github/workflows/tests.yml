@@ -1,0 +1,63 @@
+name: tests
+
+# Every push runs the whole suite on Windows and on a real Mac, and checks on the Mac that a CodeMaker and a
+# Claude Code installed where their installers put them are found, by the very commands a colleague runs.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        python: ["3.10", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install pytest
+      - run: python -m pytest tests -q
+
+  mac-install:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The Python a Mac comes with runs it
+        run: |
+          /usr/bin/python3 --version
+          /usr/bin/python3 butler.py doctor > doctor-before.json || true
+          cat doctor-before.json
+      - name: CodeMaker and Claude Code where their installers put them
+        run: |
+          mkdir -p "$HOME/.codemaker/bin" "$HOME/.local/bin"
+          printf '#!/bin/sh\necho stand-in\nexit 1\n' > "$HOME/.codemaker/bin/codemaker"
+          printf '#!/bin/sh\necho stand-in\nexit 1\n' > "$HOME/.local/bin/claude"
+          chmod +x "$HOME/.codemaker/bin/codemaker" "$HOME/.local/bin/claude"
+      - name: doctor finds both
+        run: |
+          /usr/bin/python3 butler.py doctor > doctor.json || true
+          cat doctor.json
+          /usr/bin/python3 - <<'EOF'
+          import json, os
+          d = json.load(open("doctor.json"))
+          home = os.path.expanduser("~")
+          assert d["ai"]["codemaker"]["found"] == home + "/.codemaker/bin/codemaker", d["ai"]
+          assert d["ai"]["claude"]["found"] == home + "/.local/bin/claude", d["ai"]
+          assert d["user"] == home, d["user"]
+          assert d["kol_mail_data"]["looked"][-1]["path"].endswith("Library/Application Support/kol-mail/app/data")
+          EOF
+      - name: setup gets past finding CodeMaker (the stand-in then fails the trial call, as it should)
+        run: |
+          /usr/bin/python3 butler.py setup --arg codemaker > setup.json || true
+          cat setup.json
+          /usr/bin/python3 - <<'EOF'
+          import json
+          d = json.load(open("setup.json"))
+          assert "找不到" not in d.get("error", ""), d
+          assert "USERPROFILE" not in json.dumps(d, ensure_ascii=False), d
+          EOF

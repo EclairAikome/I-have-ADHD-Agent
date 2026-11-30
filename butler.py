@@ -18,6 +18,7 @@
   butler.py eval [--arg collect|run]   测评：收新题、或者马上跑一段本周的重跑。
   butler.py dream [--arg dry]          做梦：马上回看上一周（dry 只看不记）。
   butler.py rules --arg history|restore --text <时间>   规矩.md 的旧版本，和退回到某一版。
+  butler.py doctor                     自检：版本、平台、AI 和 KOL Mail 的数据去哪找、找到了什么。只读，不开账本。
 """
 
 from __future__ import annotations
@@ -166,7 +167,7 @@ def cmd_list(cfg, book, now, args) -> dict:
             "digests": digests, "badge": nudge.badge(cfg, book, now), "focus_until": lg.stamp(focus) if focus else "",
             "work": book.kv("work_last") or {}, "backup": book.kv("backup") or {}, "now": lg.stamp(now),
             "config_errors": cfg["config_errors"], "ai": ai_state(cfg),
-            "sheet": "kol-mail" if conf.colleague(cfg) else "kol-sheet"}
+            "sheet": "kol-mail" if conf.colleague(cfg) else "kol-sheet", "version": conf.VERSION}
 
 
 def ai_state(cfg) -> dict:
@@ -178,8 +179,8 @@ def ai_state(cfg) -> dict:
 
 CHECK_TASK = "这是一次连通检查，不用看材料。只回答一个 JSON 对象，ok 写 ok。"
 CHECK_SCHEMA = {"type": "object", "properties": {"ok": {"type": "string"}}, "required": ["ok"]}
-LOGIN_HINT = {"claude": "没登录的话，在 PowerShell 运行 claude，输入 /login 登录后再选一次",
-              "codemaker": "没登录的话，在 PowerShell 运行 codemaker auth login；在家办公的先连上公司 VPN，再选一次"}
+LOGIN_HINT = {"claude": f"没登录的话，在{conf.TERMINAL}运行 claude，输入 /login 登录后再选一次",
+              "codemaker": f"没登录的话，在{conf.TERMINAL}运行 codemaker auth login；在家办公的先连上公司 VPN，再选一次"}
 
 
 def interactive() -> bool:
@@ -234,9 +235,12 @@ def cmd_setup(cfg, book, now, args) -> dict:
     if choice not in conf.BACKENDS:
         return {"status": "error", "error": "要选用哪个 AI：butler.py setup --arg codemaker 或 --arg claude",
                 "found": {b: bool(p) for b, p in found.items()}}
-    if not found[choice]:
-        where = r"%USERPROFILE%\.codemaker\bin" if choice == "codemaker" else "官方安装器装的位置"
-        return {"status": "error", "backend": choice, "error": f"找不到 {llm.LABEL[choice]} 命令行（只在{where}找）"}
+    if not found[choice]:  # every place looked, as they are on this computer: nothing left to guess
+        looked = llm.looked(choice)
+        return {"status": "error", "backend": choice, "version": conf.VERSION, "looked": looked,
+                "error": f"找不到 {llm.LABEL[choice]} 命令行。管家 {conf.VERSION} 只在这几个地方找："
+                         + "；".join(l["path"] for l in looked)
+                         + f"。装在别处的，运行 {conf.PY} butler.py doctor 把结果发给维护的人"}
     if interactive():
         say(f"正在用 {llm.LABEL[choice]} 试调用一次，大约要半分钟……")
     trial = {**cfg, "llm": {"backend": choice, "from": "setup"}}
@@ -834,7 +838,8 @@ def cmd_telegram(cfg, book, now, args) -> dict:
         missing = [w for w, ok in (("config.json 里 telegram.enabled 要是 true", t["enabled"]),
                                    ("config.json 里要写 telegram.owner_id（主人 Telegram 的数字 ID）",
                                     status["owner_id_set"]),
-                                   (r"要先把机器人 token 存成 管家\data\telegram_token.txt", status["token"])) if not ok]
+                                   (f"要先把机器人 token 存成 {conf.DATA / tg.TOKEN_FILE_NAME}", status["token"]))
+                   if not ok]
         if missing:
             return {"status": "error", "error": "；".join(missing)}
         code = tgbot.start_pairing(book, now)
@@ -851,9 +856,43 @@ def cmd_telegram(cfg, book, now, args) -> dict:
     return {"status": "error", "error": "telegram 只认 pair、status、test、unpair"}
 
 
+def cmd_doctor(cfg) -> dict:
+    """Read only, and before anything is opened: which copy runs, on what, and where it looks for each thing it
+    needs, with what is found there. What a colleague sends back when something cannot be found."""
+    import platform
+
+    def place(path) -> dict:
+        p = Path(path)
+        return {"path": str(p), "there": p.exists()}
+    backend = llm.backend_of(cfg)
+    found = {b: llm.find(b) for b in conf.BACKENDS}
+    problems = []
+    if not backend:
+        problems.append(llm.NOT_CHOSEN)
+    elif not found[backend]:
+        problems.append(f"选的是 {llm.LABEL[backend]}，但哪里都没找到它的命令行")
+    if not Path(conf.KOL_MAIL_DATA).is_dir():
+        problems.append("找不到 KOL Mail 的数据文件夹，桌宠、私信和总表快照都读不到")
+    elif conf.colleague(cfg) and not Path(cfg["todo_sheet"]).is_file():
+        problems.append("KOL Mail 还没存总表快照（todo_sheet.json）：在 KOL Mail 设置里连上自己的总表、对好列")
+    return {"status": "ok" if not problems else "problems", "version": conf.VERSION, "problems": problems,
+            "platform": sys.platform, "os": platform.platform(), "python": sys.version.split()[0],
+            "python_path": sys.executable, "butler": str(conf.HOME), "user": str(conf.USER),
+            "ai": {"backend": backend, "from": cfg["llm"].get("from", ""),
+                   **{b: {"found": found[b], "looked": llm.looked(b)} for b in conf.BACKENDS}},
+            "kol_mail_data": {"used": str(conf.KOL_MAIL_DATA),
+                              "looked": [place(p) for p in conf.KOL_MAIL_DATAS]},
+            "sheet": "kol-mail" if conf.colleague(cfg) else "kol-sheet",
+            "todo_sheet": place(cfg["todo_sheet"]), "node": place(conf.NODE), "popo_cli": place(conf.POPO_JS),
+            "config_errors": cfg["config_errors"],
+            # what KOL Mail's to-do setting should say for this copy (the butler never writes it itself)
+            "todo_command": [sys.executable, str(conf.HOME / "butler.py")]}
+
+
 COMMANDS = {"tick": cmd_tick, "work": cmd_work, "list": cmd_list, "now": cmd_now, "add": cmd_add, "act": cmd_act,
             "notice": cmd_notice, "stats": cmd_stats, "digest": cmd_digest, "review": cmd_review, "setup": cmd_setup,
-            "who": cmd_who, "telegram": cmd_telegram, "eval": cmd_eval, "dream": cmd_dream, "rules": cmd_rules}
+            "who": cmd_who, "telegram": cmd_telegram, "eval": cmd_eval, "dream": cmd_dream, "rules": cmd_rules,
+            "doctor": cmd_doctor}
 
 
 def main(argv: list[str] | None = None, now: dt.datetime | None = None, complete=None) -> int:
@@ -893,6 +932,11 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None, complete
     args.payload = payload
     args.complete = complete or llm.complete
     cfg = conf.load()
+    if args.command == "doctor":  # before the ledger is opened: it changes nothing, not even a backup
+        try:
+            return emit(cmd_doctor(cfg))
+        except Exception as e:  # noqa: BLE001
+            return emit({"status": "error", "version": conf.VERSION, "error": f"{type(e).__name__}: {e}"})
     book = lg.Ledger(guard.must_be_under(conf.DATA / "ledger.sqlite3"))
     try:
         now = now or dt.datetime.now()
@@ -903,7 +947,7 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None, complete
             # a question left unanswered, or a choice that did not work, is not asked again for a day
             said = cmd_setup(cfg, book, now, args)
             if said.get("status") != "ok":
-                say(said.get("error", "") + "。明天再问，想现在选就运行 python butler.py setup")
+                say(said.get("error", "") + f"。明天再问，想现在选就运行 {conf.PY} butler.py setup")
                 note_asked(now)
             cfg = conf.load()
         return emit(COMMANDS[args.command](cfg, book, now, args))

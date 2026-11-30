@@ -37,6 +37,18 @@ I have ADHD Agent（下文叫“管家”）是给 KOL 商务用的提醒 agent�
 7. 引导我在终端（Windows 是 PowerShell）里进到管家文件夹，运行 python butler.py setup（Mac 上是 python3），选 CodeMaker 或 Claude Code，确认试调用通过。
 ```
 
+## 更新和自检
+
+在管家文件夹里运行 `git pull` 更新。Mac 和 Windows 的位置管家自己会认，不用改 `conf.py`。以前照旧版安装提示改过 `conf.py` 的，`git pull` 会被本地改动挡住，先运行 `git checkout -- conf.py` 丢掉那处改动再拉。
+
+更新完运行 `python butler.py doctor`（Mac 上是 `python3`）。它只读不写，会列出：
+- 版本号，可以拿来和最新 Release 对；
+- 平台和 Python；
+- Claude Code、CodeMaker、KOL Mail 数据、node 和 popo-cli 分别去哪找过、找到了什么；
+- KOL Mail 的 todo.command 该填什么。
+
+`problems` 是空的就说明装好了。找不到什么，把这段输出原样发给维护的人。
+
 ## 怎么用
 
 装好以后基本不用管它。

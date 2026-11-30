@@ -15,6 +15,8 @@ description: 主人的“管家”账本（<工作目录>\管家\butler.py）的
 python -X utf8 "<工作目录>/管家/butler.py" <命令> ...
 ```
 
+Mac 上把 `python` 换成 `python3`。找不到 AI、读不到 KOL Mail 的数据这类问题，先跑 `butler.py doctor`，它只读不写，会列出版本号、平台、每样东西去哪找过、找到了什么，原样发给维护的人。
+
 输出都是一行 JSON。Git Bash 里中文参数会乱码，带中文的内容一律走 `--stdin`，把 JSON 写进 scratchpad 的文件再喂进去：
 
 ```bash
@@ -76,7 +78,7 @@ python -X utf8 ".../butler.py" act --id 12 --action done --by session
 - 桌宠上的“欠 N 件”是今天摆出来的那几件（默认 3 件），清完或推后了才摆下一批。账上到期的总数是 `list` 里 badge 的 all_due，别拿桌宠的数字当总数说。主人当天自己记的、已经到期的事会直接进当天这几件。
 - 主人欠的排在前面。对方欠的到了该跟进的日子，一天最多提两件。还在洽谈的达人只记主人答应过的事，对方没回报价不记，主人两周以上没回的报价也不记。
 - 记录里看不出做没做的事（confidence 是 maybe，多半是付款、后台分成这类管家看不到痕迹的），桌宠一天挑两件问“做过了吗”。主人在会话里说某件其实还没做，用 `act --action confirm`；说做过了用 `done`。
-- 模型走 Claude Code 或 CodeMaker，由 `管家\config.json` 的 `llm.backend` 定，没写就用 `butler.py setup` 选过的。`list` 输出的 `ai.missing` 不为空、或 `work.errors` 说还没选 AI，就请主人（或同事）在 PowerShell 里运行 `python butler.py setup` 自己选，会话里不替人选。
+- 模型走 Claude Code 或 CodeMaker，由 `管家\config.json` 的 `llm.backend` 定，没写就用 `butler.py setup` 选过的。`list` 输出的 `ai.missing` 不为空、或 `work.errors` 说还没选 AI，就请主人（或同事）在终端里（Windows 是 PowerShell）运行 `python butler.py setup`（Mac 上是 `python3`）自己选，会话里不替人选。
 - 判断规矩在 `管家\规矩.md`，是直接给模型看的。主人定了新规矩（比如某类事不用提醒），改这个文件，同时照常记进记忆。
 - 主人说“先别提醒我”“专注一小时”：`act --action focus --arg 60`；取消用 `unfocus`。
 - 账本每天第一次被用到时整本抄一份 `ledger-<日期>.sqlite3`，留 30 天，位置看 `config.json` 的 `backup`。主人想退回某天，先停掉宿主程序，把 `data` 里的 `ledger.sqlite3` 和它的 `-wal`、`-shm` 挪走，再把那天的备份复制成 `data\ledger.sqlite3`。动手前先跟主人确认退回哪一天。

@@ -52,7 +52,8 @@ INSTRUCTION_FILES = ("CLAUDE.md", "CLAUDE.local.md", ".mcp.json", "AGENTS.md", "
                      "codemaker.json", "codemaker.jsonc", "opencode.json", "opencode.jsonc")
 FORBIDDEN_IN_WORKDIR = (".claude", *INSTRUCTION_FILES)
 LABEL = {"claude": "Claude Code", "codemaker": "CodeMaker"}
-NOT_CHOSEN = "还没选用哪个 AI。在 PowerShell 里进到管家的文件夹，运行 python butler.py setup 选 Claude Code 或 CodeMaker"
+NOT_CHOSEN = (f"还没选用哪个 AI。在{conf.TERMINAL}里进到管家的文件夹，运行 {conf.PY} butler.py setup "
+              "选 Claude Code 或 CodeMaker")
 _usage_lock = threading.Lock()  # reviews run side by side: one line at a time (the weekly budget reads them)
 _tripped = ""  # a safety check failed in this process: no more model calls until the next round
 
@@ -94,6 +95,19 @@ def find_codemaker() -> str | None:
     """Only where the company installer puts it (on a Mac also Homebrew's and /usr/local's bin); PATH and the
     settings have no say."""
     return next((str(p) for p in conf.CODEMAKER_PATHS if runnable(p)), None)
+
+
+def looked(backend: str) -> list[dict]:
+    """Every place this computer is searched for the command line, with what is there: for setup's error and doctor."""
+    patterns = conf.CLAUDE_PATTERNS if backend == "claude" else conf.CODEMAKER_PATHS if backend == "codemaker" else ()
+    out = []
+    for pattern in patterns:
+        hits = glob.glob(str(pattern)) if any(ch in str(pattern) for ch in "*?[") else [str(pattern)]
+        if not hits:
+            out.append({"path": str(pattern), "there": False, "runnable": False})
+        for hit in hits:
+            out.append({"path": hit, "there": Path(hit).exists(), "runnable": runnable(hit)})
+    return out
 
 
 def find(backend: str) -> str | None:
